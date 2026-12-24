@@ -1,0 +1,17 @@
+{
+  "_about": "Track segment priority for the dv pack, read by tools/track/priority.py. A number per class, -2..2: the route search costs a segment length * (1 - priority / 5). Overrides: a DV track id (as in the segment ids, S<track id>.<span>) to a number or a class name. Tune by editing and rebuilding.",
+  "_main": "1: the planner's heuristic is straight-line metres, so cheaper main track makes its search greedier, and at 2 many routes come out kilometres longer. SW or CW to MB or CME runs out of the 5000-iteration budget; a waypoint on Road_8 clears it (README known issues)",
+  "classes": {
+    "main": 1,
+    "yard-through": 0,
+    "yard-ladder": -1,
+    "siding": -2,
+    "spur": -2
+  },
+  "overrides": {
+    "_Y_CMS_B-06-O": "an outbound track that cuts across CMS: a siding, so through trains keep to the main",
+    "Y_CMS_B-06-O": "siding",
+    "_Y_FF_C-05-O": "an outbound track on FF's straight road: a siding, so through trains keep to the Y_FF_-- lead, which matters as the refill fills it",
+    "Y_FF_C-05-O": "siding"
+  }
+}

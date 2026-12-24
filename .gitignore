@@ -1,0 +1,11 @@
+__pycache__/
+# a build's own output, and a virtual environment for the requirements
+output/
+.venv/
+venv/
+# outputs of the steps run by hand, without build.py
+tools/tables/data/
+tools/tables/report.json
+tools/dvpack/out/
+relay/dv/Signs.json
+relay/dv/Tables.json

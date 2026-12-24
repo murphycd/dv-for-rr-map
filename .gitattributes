@@ -1,0 +1,10 @@
+# Text files keep LF line endings in every checkout, so the scripts copied into the pack are byte for byte the same
+# whatever the system.
+*.rl text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf

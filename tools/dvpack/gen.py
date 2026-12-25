@@ -53,7 +53,7 @@ import mapjson  # noqa: E402  tools/pack/mapjson.py
 import priority  # noqa: E402  tools/track/priority.py
 
 DEFAULT_YARDS = ["MF", "IMW"]
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CREDITS = "Layout from Derail Valley by Altfuture."   # the map's and terrain's credits, the terrain's attribution
 PARTS_LOAD = "rr/repair-parts"
 ORIGIN = {"latitude": 46.0, "longitude": 8.0}   # never fetched: Fetch Terrain must not be used on this pack
@@ -426,9 +426,13 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
                   "indexKey": SIGN_INDEX_KEY, "transform": {"add": list(common.OFFSET)}, "boards": bds}
     # ---- terrain, streamed; the rail-to-ground probes answered from each tile as written
     probes = checks.rail_probes(ctx)
+    bprobes = checks.board_probes(bds)
     manifest, depth, trep, got = terrain.build(S, N, inc, [G.T[k] for k in tts], sink,
-                                               probes=[(p[2][0], p[2][2]) for p in probes], whole=whole, log=log,
+                                               probes=[(p[2][0], p[2][2]) for p in probes]
+                                               + [(x, z) for _, x, z in bprobes], whole=whole, log=log,
                                                procs=jobs)
+    ctx["boardGround"] = {k: g for (k, _, _), g in zip(bprobes, got[len(probes):])}
+    got = got[:len(probes)]
     ctx["probeRows"] = [(p[0], p[1], p[2], p[2][1] - g) for p, g in zip(probes, got)]
     ctx["terrainSteps"] = trep["steps"]
     # ---- pack files

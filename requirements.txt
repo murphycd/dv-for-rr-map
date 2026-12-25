@@ -1,20 +1,9 @@
-# build.py's packages, pinned, for Python 3.12 to 3.14 (UnityPy and lz4 have no 3.15 builds). Another Python
-# gets "Ignoring ..." for every line, and build.py says how to fix it. Install into .venv:
+# build.py's packages, pinned, for Python 3.12 to 3.15. Wheels only, nothing to compile: numpy has one for each of
+# those, dnfile and pefile are pure Python. Unity's files are read by tools/extract/dvassets.py (Python's own
+# modules). Another Python gets "Ignoring ..." for every line, and build.py says how to fix it. Install into .venv:
 #   .venv\Scripts\python -m pip install -r requirements.txt     (Linux: .venv/bin/python)
-UnityPy==1.25.4; python_version < "3.15" and python_version >= "3.12"
-numpy==2.5.4; python_version < "3.15" and python_version >= "3.12"
-dnfile==0.18.0; python_version < "3.15" and python_version >= "3.12"
-# UnityPy's and dnfile's own dependencies, pinned as installed
-archspec==0.2.9; python_version < "3.15" and python_version >= "3.12"
-astc-encoder-py==0.1.12; python_version < "3.15" and python_version >= "3.12"
-attrs==26.1.0; python_version < "3.15" and python_version >= "3.12"
-brotli==1.2.1; python_version < "3.15" and python_version >= "3.12"
-etcpak==0.9.15; python_version < "3.15" and python_version >= "3.12"
-fmod_toolkit==0.1.3; python_version < "3.15" and python_version >= "3.12"
-fsspec==2026.9.0; python_version < "3.15" and python_version >= "3.12"
-lz4==4.4.5; python_version < "3.15" and python_version >= "3.12"
-pefile==2024.8.26; python_version < "3.15" and python_version >= "3.12"
-pillow==13.0.0; python_version < "3.15" and python_version >= "3.12"
-pyfmodex==0.7.2; python_version < "3.15" and python_version >= "3.12"
-texture2ddecoder==1.0.6; python_version < "3.15" and python_version >= "3.12"
-tpk_ar==0.2.4; python_version < "3.15" and python_version >= "3.12"
+--only-binary :all:
+numpy==2.5.4; python_version >= "3.12" and python_version < "3.16"
+dnfile==0.18.0; python_version >= "3.12" and python_version < "3.16"
+# dnfile's own dependency, pinned as installed
+pefile==2024.8.26; python_version >= "3.12" and python_version < "3.16"

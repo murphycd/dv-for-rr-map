@@ -21,12 +21,12 @@ r"""Build the `dv` map pack for Railroader from your own Derail Valley and Railr
     --skip-space-check  build even if a drive looks too full
     --verbose       each step's full output: its command line, its time, its figures as JSON
 
-Both games are only read, never written. The pack is generated from them on your machine. No game files or game
-data ship with these tools. Needs Python 3.12, 3.13 or 3.14 (tested on 3.14; two of the packages have no
-3.15 builds) and the packages in requirements.txt, in a virtual environment (the message when they're missing says
-how). A normal build prints a line or two a step and ends with "built ..." (and "installed in ..."); the figures
-are in OUT/build-report.json. Ctrl+C stops it with one line and exit code 130 (any Ctrl+C after the first is ignored
-while it stops; once the pack is installed, it says so), and the next run clears what's left.
+Both games are only read, never written. The pack is generated from them on your machine. No game files or game data
+ship with these tools. Needs Python 3.12, 3.13, 3.14 or 3.15 (tested on each) and the packages in requirements.txt
+(numpy, dnfile, pefile: wheels or pure Python, no compiler), in a virtual environment (the message when they're
+missing says how). A normal build prints a line or two a step and ends with "built ..." (and "installed in ...");
+the figures are in OUT/build-report.json. Ctrl+C stops it with one line and exit code 130 (any Ctrl+C after the
+first is ignored while it stops; once the pack is installed, it says so), and the next run clears what's left.
 
 Folders: a folder is only ever deleted or replaced if these tools made it (a work folder or a staging folder holds
 a marker file, .dvrr-work, .dvrr-pack or .dvrr-install; a pack's Info.json says dv/dv) or it's empty, and the
@@ -53,7 +53,7 @@ The pipeline, one step after another (each a script under tools/, run with this 
 """
 import sys
 
-PY_MIN, PY_MAX, PY_TESTED = (3, 12), (3, 14), "3.14"
+PY_MIN, PY_MAX, PY_TESTED = (3, 12), (3, 15), "3.15"
 
 
 def python_ok(v=None):
@@ -64,20 +64,19 @@ def python_ok(v=None):
         return None
     this = "%d.%d" % v
     if v > PY_MAX:
-        why = ("Python %s is too new for this: two packages it needs (UnityPy, lz4) have no builds for %s yet."
-               % (this, this))
+        why = "Python %s is too new for this: it needs 3.12 to 3.15, the versions it was tested on." % this
     else:
-        why = "Python %s is too old for this: it needs 3.12, 3.13 or 3.14." % this
+        why = "Python %s is too old for this: it needs 3.12 to 3.15." % this
     if sys.platform == "win32":
-        get = ('Get Python %s: the "Windows installer (64-bit)" from python.org/downloads/windows, or `py install %s` '
-               "if you have Python's install manager." % (PY_TESTED, PY_TESTED))
+        get = ("Get Python %s: Python's install manager from python.org (the big button), then `py install %s`; or "
+               'the "Windows installer (64-bit)" from python.org/downloads/windows.' % (PY_TESTED, PY_TESTED))
         return remake_venv(why + " " + get + " Then remake .venv with it and build", ["py", "-" + PY_TESTED])
-    uv = ["uv", "venv", "--seed", "--python", PY_TESTED, ".venv"]
+    uv = ["uv", "venv", "--clear", "--seed", "--python", PY_TESTED, ".venv"]
     py3 = shutil.which("python3") or ""
     if _same(py3, sys.executable) or _same(py3, getattr(sys, "_base_executable", None) or sys.executable):
         # python3 is this Python, so it can't make .venv
         return remake_venv(why + " Make .venv with Python %s through uv and build" % PY_TESTED, first=uv)
-    return remake_venv(why + " Make .venv with Python 3.12 to 3.14: your distro's python3 (`python3 -m venv --clear "
+    return remake_venv(why + " Make .venv with Python 3.12 to 3.15: your distro's python3 (`python3 -m venv --clear "
                        ".venv`) if `python3 --version` says one of those, otherwise `%s`. Then" % quote(uv))
 
 
@@ -262,21 +261,41 @@ def need(d, rels, what):
 
 def unity_version(data):
     """PlayerSettings.bundleVersion from globalgamemanagers (the game's own version string), or None."""
+    sys.path.insert(0, os.path.join(TOOLS, "extract"))
     try:
-        import UnityPy
-        for o in UnityPy.load(os.path.join(data, "globalgamemanagers")).objects:
+        import dvassets   # tools/extract/dvassets.py: its Unity file reader, Python's own modules only
+        for o in dvassets.load(os.path.join(data, "globalgamemanagers")).objects:
             if o.type.name == "PlayerSettings":
-                try:
-                    return str(o.read_typetree().get("bundleVersion"))
-                except Exception:   # no type tree for this Unity version: the first length-prefixed x.y.z string
-                    raw = o.get_raw_data()
-                    for m in re.finditer(rb"\d+\.\d+\.\d+[0-9A-Za-z.\-]*", raw):
-                        if m.start() >= 4 and int.from_bytes(raw[m.start() - 4:m.start()], "little") == len(m.group()):
-                            return m.group().decode()
-                    return None
+                return bundle_version(o.get_raw_data())
     except Exception:
         return None
+    finally:
+        sys.path.remove(os.path.join(TOOLS, "extract"))
     return None
+
+
+def bundle_version(raw):
+    """bundleVersion out of PlayerSettings' raw bytes (the games hold no type trees): the last of the strings Unity
+    writes back to back after macAppStoreCategory ("public.app-category...") and the fixed-size fields behind it.
+    Unity 2019.4 (DV) writes bundleVersion alone there; 2022 and later (Railroader's Unity 6) write
+    visionOSBundleVersion and tvOSBundleVersion before it. None if there's no such string."""
+    def string_at(p):   # (the string, where the next field starts) if a length-prefixed string starts at p
+        n = int.from_bytes(raw[p:p + 4], "little") if p + 4 <= len(raw) else 0
+        text = raw[p + 4:p + 4 + n]
+        if 1 <= n <= 64 and len(text) == n and all(32 <= c < 127 for c in text):
+            return text.decode(), (p + 4 + n + 3) // 4 * 4
+        return None
+    k = raw.find(b"public.app-category.")
+    if k < 4 or k % 4 or not string_at(k - 4):
+        return None
+    p = string_at(k - 4)[1]
+    while p < len(raw) and not string_at(p):
+        p += 4
+    run = []
+    while string_at(p):
+        text, p = string_at(p)
+        run.append(text)
+    return run[-1] if run else None
 
 
 documents = folders.documents
@@ -425,18 +444,24 @@ def strip_test_block(path):
 
 IMPORT_CHECK = """import json
 miss = []
-for m in ("numpy", "UnityPy", "dnfile"):
+for m in ("numpy", "dnfile"):
     try:
         __import__(m)
     except Exception as e:
-        miss.append([m, "%s: %s" % (type(e).__name__, str(e)[:160])])
+        root = e
+        while root.__cause__ or root.__context__:
+            root = root.__cause__ or root.__context__
+        text = " ".join(str(root).split())[:160]
+        gone = isinstance(e, ModuleNotFoundError) and e.name == m   # not there at all, rather than broken
+        miss.append([m, "%s: %s" % (type(root).__name__, text), not gone])
 print(json.dumps(miss))
 """
 
 
 def missing_packages(isolated, exe=None):
-    """[[package, why]] a Python (this one) can't import, run as the steps run (-I) or not; None if the check
-    didn't run."""
+    """[[package, why, broken]] a Python (this one) can't import, run as the steps run (-I) or not; None if the
+    check didn't run. broken: it's there but doesn't import (its deepest error is `why`), as when .venv was made
+    again over one from another Python version without --clear and pip found it already installed."""
     flags = ["-I", "-X", "utf8"] if isolated else ["-X", "utf8"]
     try:
         r = subprocess.run([exe or sys.executable] + flags + ["-c", IMPORT_CHECK], capture_output=True, text=True,
@@ -461,11 +486,12 @@ def need_packages():
     """Stop, saying what to type, when a package from requirements.txt doesn't import the way every step runs (this
     Python's own packages only). The lines are typed from the repository's folder, name its .venv by its relative
     path, and end with build.py and the arguments this run was given. A .venv whose Python won't do (too new, too old,
-    or one that no longer runs) is made again with this Python rather than installed into."""
+    or one that no longer runs), or whose packages are there but broken, is made again with this Python (--clear)
+    rather than installed into."""
     missing = missing_packages(True)
     if missing == []:
         return
-    names = ", ".join(m[0] for m in missing) if missing else "numpy, UnityPy, dnfile (the check didn't run)"
+    names = ", ".join(m[0] for m in missing) if missing else "numpy, dnfile (the check didn't run)"
     vpy = venv_python()
     vexe = os.path.join(ROOT, vpy + (".exe" if sys.platform == "win32" else ""))
     seen = missing_packages(False)
@@ -474,7 +500,8 @@ def need_packages():
         why = ("They're installed for your user account or through PYTHONPATH, which the build's steps leave out; "
                "a `pip install --user` doesn't count. ")
     elif missing:
-        why = "".join("%s: %s. " % (m, w) for m, w in missing if "No module named" not in w)
+        why = "".join("%s is there but doesn't import (%s). " % (m[0], m[1]) if m[2] else "" for m in missing)
+    broken = bool(missing) and any(m[2] for m in missing)
     pip = ["-m", "pip", "install", "-r", "requirements.txt"]
     elsewhere = sys.prefix != sys.base_prefix and not _same(sys.executable, vexe)   # in some other virtual env
     other = os.path.lexists(vexe) and not _same(sys.executable, vexe)     # a .venv that isn't this Python (or a
@@ -482,21 +509,31 @@ def need_packages():
     venv_v = python_version_of(vexe) if other and not elsewhere else None
     if elsewhere:
         how = "Install them into this virtual environment, then run build.py again"
-        lines = [quote([this_python()] + pip), again()]
+        lines = [quote([this_python()] + pip + (["--force-reinstall"] if broken else [])), again()]
+    elif broken and _same(sys.executable, vexe):
+        raise SystemExit(remake_venv("this Python (%s) lacks %s, which build.py needs. %sMost likely .venv was made "
+                                     "again over one from another Python version, which keeps the old packages. "
+                                     "Remake it clean and build" % (sys.executable, names, why), [base_python()]))
     elif other and (venv_v is None or not PY_MIN <= venv_v <= PY_MAX):
         if venv_v is None:
             said = "doesn't run (the Python it was made with may be gone)"
         elif venv_v > PY_MAX:
-            said = "was made with Python %d.%d, which is too new for this (two packages it needs have no builds for " \
-                   "it yet)" % venv_v
+            said = "was made with Python %d.%d, which is too new for this" % venv_v
         else:
             said = "was made with Python %d.%d, which is too old for this" % venv_v
         raise SystemExit(remake_venv("this Python (%s) lacks %s, which build.py needs, and the virtual environment in "
                                      ".venv %s. Remake .venv with this Python and build"
                                      % (sys.executable, names, said), [base_python()]))
-    elif other and missing_packages(True, vexe) == []:
+    elif other and (vmiss := missing_packages(True, vexe)) == []:
         how = "The virtual environment in .venv has them: run build.py with its Python"
         lines = [again(python=vpy)]
+    elif other and vmiss and any(m[2] for m in vmiss):
+        bad = [m[0] for m in vmiss if m[2]]
+        raise SystemExit(remake_venv("this Python (%s) lacks %s, which build.py needs, and in the virtual environment "
+                                     "in .venv %s %s there but doesn't import (most likely left from another Python "
+                                     "version). Remake .venv clean with this Python and build"
+                                     % (sys.executable, names, " and ".join(bad), "is" if len(bad) == 1 else "are"),
+                                     [base_python()]))
     elif os.path.isfile(vexe):
         how = "Install them into the virtual environment in .venv and run build.py with its Python"
         lines = [quote([vpy] + pip), again(python=vpy)]

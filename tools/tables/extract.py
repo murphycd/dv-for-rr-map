@@ -7,7 +7,7 @@ each build reads them from the player's own installs.
 
 dv-cargo.json   Derail Valley's 106 CargoType_v2 assets (resources.assets): id, enum value, mass per unit (kg; a DV
                 car carries one unit), full damage price and the DV car types (TrainCarType_v2 ids) that may load it.
-                Parsed with UnityPy (requirements.txt), as tools/extract/stations.py parses the stations: each
+                Parsed with tools/extract/dvassets.py, as tools/extract/stations.py parses the stations: each
                 asset's fields read in their stored order (dv_cargo).
 rr-defs.json    Railroader 0.6.3's car definitions (StreamingAssets/AssetPacks/*/Definitions.json, kind Car, no
                 locomotives or tenders) and loads (AssetPacksCore/loads and AssetPacks/loads*/Definitions.json, kind
@@ -18,7 +18,7 @@ import glob, json, os, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "extract"))
-from dvassets import R, data_dir  # noqa: E402  tools/extract/dvassets.py: the raw field reader, DV_DATA or Steam's path
+from dvassets import R, data_dir, load  # noqa: E402  tools/extract/dvassets.py: field reader, DV_DATA, Unity reader
 DATA = os.path.join(os.environ["DVRR_WORK"], "tables") if os.environ.get("DVRR_WORK") else os.path.join(HERE, "data")
 DV = data_dir()
 RR = os.environ.get("RR_DATA", r"C:/Program Files (x86)/Steam/steamapps/common/Railroader/Railroader_Data/StreamingAssets")
@@ -27,9 +27,8 @@ CARGO_CLASS, CARTYPE_CLASS = "CargoType_v2", "TrainCarType_v2"
 
 
 def dv_cargo():
-    import UnityPy  # requirements.txt
     scripts = {}
-    for o in UnityPy.load(os.path.join(DV, "globalgamemanagers.assets")).objects:
+    for o in load(os.path.join(DV, "globalgamemanagers.assets")).objects:
         if o.type.name == 'MonoScript':
             n = o.read().m_ClassName
             if n in (CARGO_CLASS, CARTYPE_CLASS):
@@ -39,7 +38,7 @@ def dv_cargo():
                          % (CARGO_CLASS, CARTYPE_CLASS))
     CARGO_SCRIPT = next(k for k, v in scripts.items() if v == CARGO_CLASS)
     CARTYPE_SCRIPT = next(k for k, v in scripts.items() if v == CARTYPE_CLASS)
-    env = UnityPy.load(os.path.join(DV, "resources.assets"))
+    env = load(os.path.join(DV, "resources.assets"))
     sf = list(env.files.values())[0]
     ext = [os.path.basename(e.path).lower() for e in sf.externals]
     cargo, cartypes = [], {}

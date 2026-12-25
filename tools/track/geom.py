@@ -1,7 +1,7 @@
 """Railroader 0.6.3 track geometry, and cubic Bezier helpers, in numpy.
 
 Matches Railroader 0.6.3's behaviour for a segment's curve from its two nodes (rr_curve), the curvature in
-degrees it reads off a segment (game_degrees) and the speed it allows on a curve (curve_mph).
+degrees it reads off a segment (game_degrees; posting_degrees, with a margin for the posted limit) and the speed it allows on a curve (curve_mph).
 World axes: x east, y up, z north. A node's rotation is (pitch, yaw, roll) in degrees, Unity's Euler order; yaw 0
 faces north, positive pitch tips the forward end down.
 """
@@ -97,9 +97,9 @@ def t_at(P, d, table=None):
     return np.interp(d, c, t)
 
 
-def game_degrees(P):
-    """The curvature the game reads off a segment: six points evenly spaced by length, five fifths, each
-    2 asin(100 ft sin(turn/2) / horizontal chord), rounded (banker's, as Mathf.RoundToInt); the largest, and all five."""
+def raw_degrees(P):
+    """game_degrees' five fifths before rounding: six points evenly spaced by length, each fifth
+    2 asin(100 ft sin(turn/2) / horizontal chord), 0 where degenerate."""
     tab = arc_table(P)
     L = tab[1][-1]
     ts = t_at(P, L * np.arange(6) / 5.0, tab)
@@ -110,14 +110,32 @@ def game_degrees(P):
         dist = math.hypot(b[0] - a[0], b[2] - a[2])
         fa, fb = np.array([d[j][0], 0, d[j][2]]), np.array([d[j + 1][0], 0, d[j + 1][2]])
         if dist < 1e-4 or fa @ fa < 1e-8 or fb @ fb < 1e-8:
-            out.append(0); continue
+            out.append(0.0); continue
         ang = angle_deg(fa, fb)
         if ang < 0.001:
-            out.append(0); continue
+            out.append(0.0); continue
         x = 100.0 * math.sin(math.radians(ang * 0.5)) / (dist * FT_PER_M)
-        deg = 180.0 if x >= 1 else 2 * math.degrees(math.asin(x))
-        out.append(int(round(deg)))
+        out.append(180.0 if x >= 1 else 2 * math.degrees(math.asin(x)))
+    return out
+
+
+def game_degrees(P):
+    """The curvature the game reads off a segment: each fifth (raw_degrees) rounded (banker's, as Mathf.RoundToInt);
+    the largest, and all five."""
+    out = [int(round(deg)) for deg in raw_degrees(P)]
     return max(out), out
+
+
+# degrees: a fifth this close under the game's rounding edge is posted as if it read the next degree. The game
+# measures curvature at run time in float32 (Graph.SampleCurvature, Mathf.RoundToInt) from the written, rounded
+# poses, so a fifth right at the edge can read either way there.
+POST_MARGIN = 0.05
+
+
+def posting_degrees(P, margin=POST_MARGIN):
+    """The degrees a segment's posted limit assumes: game_degrees, with a fifth within margin under x.5 taken as
+    x + 1 (and x.5 itself as x + 1, whichever way the game's banker's rounding goes)."""
+    return max(max(int(round(r)), int(math.floor(r + 0.5 + margin))) for r in raw_degrees(P))
 
 
 def curve_mph(deg, equipment_limit=23.0):

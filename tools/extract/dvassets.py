@@ -1,7 +1,8 @@
-"""Reading Derail Valley's own files, read-only: its Unity scenes and assets (UnityPy) and its enums (dnfile).
+"""Reading Derail Valley's own files, read-only: its Unity scenes and assets (load, below) and its enums (dnfile).
 
-Shared by tools/extract/tracks.py and stations.py; tools/tables/extract.py and tools/terrain/dvterrain.py take R or
-data_dir from it. Nothing here is DV data: the files are read from the player's own install each build.
+Shared by tools/extract/tracks.py and stations.py; tools/tables/extract.py and tools/terrain/dvterrain.py take R,
+load or data_dir from it, and build.py takes load for the games' versions. Nothing here is DV data: the files are
+read from the player's own install each build.
 
   data_dir()        DerailValley_Data: DV_DATA, else the default Steam path
   work_dir()        where extracted files go: DVRR_WORK (build.py sets it)
@@ -10,11 +11,18 @@ data_dir from it. Nothing here is DV data: the files are read from the player's 
                     reader positioned after the MonoBehaviour head and m_Name; the class names come from the
                     MonoScript objects of globalgamemanagers.assets (and of the file itself), as Unity resolves m_Script
   enum(dll, ns, name)   {member: value} of a C# enum in DV's Managed/<dll>, in declaration order
+  load(path)        a Unity serialized file (format 17 to 22) or UnityFS bundle, read the way UnityPy's load() reads
+                    it, as far as these tools use it: .files, .objects, each object's .path_id, .type.name,
+                    get_raw_data(), parse_monobehaviour_head() and read() for GameObject, Transform, RectTransform and
+                    MonoScript (Unity 2019.4's layouts, DV's). Python's own modules only, so any Python 3.12 or later
+                    reads DV the same way; checked against UnityPy 1.25.4 on all 524 of DV's level files, its
+                    globalgamemanagers(.assets), resources.assets and 1,024 terrain bundles (same objects, bytes
+                    and fields).
 
-A MonoBehaviour's own fields are read raw, in the order DV's classes declare them (UnityPy has no type trees for
-them): ints, floats, PPtrs (fileID, pathID), aligned bools, bytes and strings, arrays as a count then the items.
+A MonoBehaviour's own fields are read raw, in the order DV's classes declare them (the files hold no type trees):
+ints, floats, PPtrs (fileID, pathID), aligned bools, bytes and strings, arrays as a count then the items.
 """
-import os, struct, sys, traceback
+import os, re, struct, sys, traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_DV = r"C:/Program Files (x86)/Steam/steamapps/common/Derail Valley/DerailValley_Data"
@@ -74,14 +82,6 @@ def qrot(q, v):
     return (vx + w * tx + y * tz - z * ty, vy + w * ty + z * tx - x * tz, vz + w * tz + x * ty - y * tx)
 
 
-def unitypy():
-    try:
-        import UnityPy
-    except ImportError:
-        raise SystemExit("UnityPy isn't installed for this Python (%s): install requirements.txt into it" % sys.executable)
-    return UnityPy
-
-
 _SCRIPTS = {}
 
 
@@ -94,7 +94,7 @@ def _index(D, fname, sf=None):
             if not os.path.isfile(os.path.join(D, fname)):   # Unity's built-in resources hold none of DV's scripts
                 _SCRIPTS[key] = out
                 return out
-            env = unitypy().load(os.path.join(D, fname))
+            env = load(os.path.join(D, fname))
             sf = list(env.files.values())[0]
         for o in sf.objects.values():
             if o.type.name == 'MonoScript':
@@ -108,7 +108,7 @@ class Assets:
 
     def __init__(self, f, D=None):
         D = D or data_dir()
-        env = unitypy().load(os.path.join(D, f))
+        env = load(os.path.join(D, f))
         self.sf = sf = list(env.files.values())[0]
         own = _index(D, f, sf)
         ext = [os.path.basename(e.path).lower() for e in sf.externals]
@@ -154,3 +154,244 @@ def enum(dll, ns, name, D=None):
                 break
             return out
     raise SystemExit("enum %s.%s not found in %s: is this the Derail Valley build the tools were made for?" % (ns, name, dll))
+
+
+# ---------------------------------------------------------------------------------------------------- Unity files
+
+def lz4_block(src, size):
+    """An LZ4 block (no frame header) decompressed to exactly `size` bytes; ValueError if it doesn't fit."""
+    dst = bytearray()
+    i, n = 0, len(src)
+    try:
+        while True:
+            tok = src[i]; i += 1
+            lit = tok >> 4
+            if lit == 15:
+                while True:
+                    b = src[i]; i += 1; lit += b
+                    if b != 255:
+                        break
+            dst += src[i:i + lit]; i += lit
+            if len(dst) > size:
+                break
+            if i >= n:
+                break
+            off = src[i] | src[i + 1] << 8; i += 2
+            ml = tok & 15
+            if ml == 15:
+                while True:
+                    b = src[i]; i += 1; ml += b
+                    if b != 255:
+                        break
+            ml += 4
+            start = len(dst) - off
+            if off == 0:
+                raise ValueError("LZ4 match at offset 0")
+            if start < 0:
+                raise ValueError("LZ4 match before the start")
+            if ml <= off:
+                dst += dst[start:start + ml]
+            else:   # overlapping: the last `off` bytes repeat
+                dst += (dst[start:] * (ml // off + 1))[:ml]
+            if len(dst) > size:
+                break
+    except IndexError:
+        raise ValueError("LZ4 block cut short")
+    if len(dst) != size:
+        raise ValueError("LZ4 block is %d bytes, not %d" % (len(dst), size))
+    return bytes(dst)
+
+
+def _unpack(data, size, kind):
+    """A bundle's block, by its compression kind (flags & 0x3f): 0 none, 1 LZMA, 2 and 3 LZ4."""
+    if kind == 0:
+        if len(data) != size:
+            raise ValueError("stored block is %d bytes, not %d" % (len(data), size))
+        return data
+    if kind in (2, 3):
+        return lz4_block(data, size)
+    if kind == 1:
+        import lzma
+        props, dict_size = data[0], struct.unpack_from('<I', data, 1)[0]
+        lc, lp, pb = props % 9, props // 9 % 5, props // 45
+        f = [{"id": lzma.FILTER_LZMA1, "dict_size": dict_size, "lc": lc, "lp": lp, "pb": pb}]
+        out = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=f).decompress(data[5:], size)
+        if len(out) != size:
+            raise ValueError("LZMA block is %d bytes, not %d" % (len(out), size))
+        return out
+    raise ValueError("bundle compression %d isn't handled" % kind)
+
+
+class _In:
+    """A reader over bytes: big- or little-endian fixed fields, C strings, alignment."""
+
+    def __init__(s, b, p=0, end='<'): s.b = b; s.p = p; s.e = end
+    def get(s, fmt):
+        v = struct.unpack_from(s.e + fmt, s.b, s.p); s.p += struct.calcsize(s.e + fmt); return v if len(v) > 1 else v[0]
+    def raw(s, n):
+        if n < 0 or s.p + n > len(s.b):
+            raise ValueError("file cut short")
+        v = s.b[s.p:s.p + n]; s.p += n; return v
+    def count(s):
+        n = s.get('i')
+        if n < 0:
+            raise ValueError("negative count %d" % n)
+        return n
+    def cstr(s):
+        k = s.b.index(b'\0', s.p); v = s.b[s.p:k].decode('utf8', 'replace'); s.p = k + 1; return v
+    def al(s, n=4): s.p = (s.p + n - 1) // n * n
+
+
+def _bundle(b):
+    """{node path: bytes} of a UnityFS asset bundle."""
+    r = _In(b, 0, '>')
+    if r.cstr() != 'UnityFS':
+        raise ValueError("not a UnityFS bundle")
+    version = r.get('I'); r.cstr(); engine = r.cstr()
+    v = tuple(int(x) for x in re.findall(r'\d+', engine)[:3])
+    r.get('q'); csize, usize, flags = r.get('III')
+    if version >= 7 or (2019, 4, 15) <= v < (2020,):   # as UnityPy aligns (some 2019.4 bundles say 6)
+        r.al(16)
+    if flags & 0x80:   # blocks info at the end
+        if csize > len(b):
+            raise ValueError("file cut short")
+        info = b[len(b) - csize:]
+    else:
+        info = r.raw(csize)
+    info = _In(_unpack(info, usize, flags & 0x3f), 0, '>')
+    if flags & 0x200:   # before these Unity versions the flag means encrypted (Unity China), after it padding
+        if v < (2020, 3, 34) or (2021,) <= v < (2021, 3, 2) or (2022,) <= v < (2022, 1, 1):
+            raise ValueError("encrypted bundle")
+        r.al(16)
+    info.raw(16)
+    blocks = [info.get('IIH') for _ in range(info.count())]
+    nodes = [info.get('qqI') + (info.cstr(),) for _ in range(info.count())]
+    data = bytearray()
+    for us, cs, bf in blocks:
+        data += _unpack(r.raw(cs), us, bf & 0x3f)
+    for off, size, _f, path in nodes:
+        if off < 0 or size < 0 or off + size > len(data):
+            raise ValueError("file cut short (%s)" % path)
+    return {path: bytes(data[off:off + size]) for off, size, _f, path in nodes}
+
+
+CLASS = {1: 'GameObject', 4: 'Transform', 114: 'MonoBehaviour', 115: 'MonoScript', 129: 'PlayerSettings',
+         156: 'TerrainData', 224: 'RectTransform'}
+
+
+class _Type:
+    def __init__(s, cid): s.class_id = cid; s.name = CLASS.get(cid, 'ClassID%d' % cid)
+
+
+class PPtr:
+    def __init__(s, f, p): s.m_FileID = f; s.m_PathID = p
+
+
+class _Ns:
+    def __init__(s, **kw): s.__dict__.update(kw)
+
+
+class Obj:
+    """One object of a serialized file: .path_id, .type.name, its bytes (get_raw_data), and read() for the classes
+    the extractors use (GameObject, Transform, RectTransform, MonoScript)."""
+
+    def __init__(s, sf, pid, start, size, cid):
+        s.sf = sf; s.path_id = pid; s.start = start; s.size = size; s.type = _Type(cid)
+
+    def get_raw_data(s):
+        return s.sf.b[s.start:s.start + s.size]
+
+    def _r(s):
+        return _In(s.sf.b, s.start, s.sf.e)
+
+    def parse_monobehaviour_head(s):
+        r = s._r()
+        go = PPtr(*r.get('iq')); en = r.get('B'); r.al(); sc = PPtr(*r.get('iq'))
+        return _Ns(m_GameObject=go, m_Enabled=en, m_Script=sc, m_Name=_str(r))
+
+    def read(s):
+        r = s._r(); n = s.type.name
+        if n == 'GameObject':
+            comp = [_Ns(component=PPtr(*r.get('iq'))) for _ in range(r.count())]
+            layer = r.get('I'); name = _str(r)
+            return _Ns(m_Component=comp, m_Layer=layer, m_Name=name)
+        if n in ('Transform', 'RectTransform'):
+            go = PPtr(*r.get('iq'))
+            q = r.get('4f'); p = r.get('3f'); sc = r.get('3f')
+            kids = [PPtr(*r.get('iq')) for _ in range(r.count())]
+            return _Ns(m_GameObject=go, m_LocalRotation=_Ns(x=q[0], y=q[1], z=q[2], w=q[3]),
+                       m_LocalPosition=_Ns(x=p[0], y=p[1], z=p[2]), m_LocalScale=_Ns(x=sc[0], y=sc[1], z=sc[2]),
+                       m_Children=kids, m_Father=PPtr(*r.get('iq')))
+        if n == 'MonoScript':
+            name = _str(r); order = r.get('i'); r.raw(16)
+            return _Ns(m_Name=name, m_ExecutionOrder=order, m_ClassName=_str(r), m_Namespace=_str(r),
+                       m_AssemblyName=_str(r))
+        raise ValueError("no reader for %s" % n)
+
+
+def _str(r):
+    n = r.get('i')
+    if not 0 <= n < 1 << 20:
+        raise ValueError("string length %d" % n)
+    v = r.raw(n).decode('utf8', 'replace'); r.al(); return v
+
+
+class SerializedFile:
+    """A Unity serialized file (format 17 to 22): .objects {path id: Obj} in file order, .externals (.path each),
+    .unity_version."""
+
+    def __init__(s, b, name=''):
+        s.b = b; s.name = name
+        r = _In(b, 0, '>')
+        _msize, _fsize, version, data_off = r.get('IIII')
+        if not 17 <= version <= 22:
+            raise ValueError("serialized file format %d isn't handled" % version)
+        big = r.get('B'); r.raw(3)
+        if version >= 22:
+            _msize, _fsize, data_off, _u = r.get('Iqqq')
+        r.e = s.e = '>' if big else '<'
+        s.unity_version = r.cstr(); r.get('i'); tree = r.get('B')
+        types = []
+        for _ in range(r.count()):
+            cid = r.get('i'); r.get('B'); r.get('h')
+            r.raw(32 if cid == 114 else 16)
+            if tree:
+                nodes, strings = r.get('ii'); r.raw(nodes * (32 if version >= 19 else 24) + strings)
+                if version >= 21:
+                    r.raw(4 * r.count())
+            types.append(cid)
+        s.objects = {}
+        for _ in range(r.count()):
+            r.al(); pid = r.get('q')
+            start = r.get('q' if version >= 22 else 'I') + data_off
+            size, t = r.get('Ii')
+            if start < 0 or start + size > len(b):
+                raise ValueError("file cut short")
+            if not 0 <= t < len(types):
+                raise ValueError("object type %d of %d" % (t, len(types)))
+            s.objects[pid] = Obj(s, pid, start, size, types[t])
+        for _ in range(r.count()):
+            r.get('i'); r.al(); r.get('q')
+        s.externals = []
+        for _ in range(r.count()):
+            r.cstr(); r.raw(16); r.get('i')
+            s.externals.append(_Ns(path=r.cstr()))
+
+
+class Env:
+    """A file as UnityPy's load() gives it, as far as the extractors use it: .files {name: SerializedFile},
+    .objects every object of them."""
+
+    def __init__(s, path):
+        with open(path, 'rb') as fh:
+            b = fh.read()
+        if b[:8] == b'UnityFS\0':
+            parts = {k: v for k, v in _bundle(b).items() if not k.endswith(('.resS', '.resource'))}
+        else:
+            parts = {os.path.basename(path): b}
+        s.files = {k: SerializedFile(v, k) for k, v in parts.items()}
+        s.objects = [o for f in s.files.values() for o in f.objects.values()]
+
+
+def load(path):
+    return Env(path)

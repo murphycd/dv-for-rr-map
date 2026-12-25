@@ -25,7 +25,7 @@ import argparse, collections, json, math, os, sys, time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import dvgraph, geom, limits, rockshell, turntables  # noqa: E402
+import dvgraph, geom, limits, move, rockshell, turntables  # noqa: E402
 
 ROOT = dvgraph.ROOT
 OUT = os.path.join(dvgraph.WORK, "out")
@@ -1767,6 +1767,7 @@ class Converter:
         moved = {("cut", x["chain"], round(x["s"], 4)) for x in self.diamonds if x.get("nodes")} | \
                 {("cut", x["other"], round(x["other_s"], 4)) for x in self.diamonds if x.get("nodes")}
         fit_lat, fit_h, bore = [], [], []   # bore: (segment id, liner_drift) of each segment fitted at TUN_*, else None
+        self.seg_span = {sg["id"]: (sg["chain"], sg["s0"], sg["s1"]) for sg in segs}   # for move.py
         used = {k for sg in segs for k in (sg["ka"], sg["kb"])}
         for key, n in nodes.items():
             if key not in used:
@@ -1805,7 +1806,9 @@ class Converter:
             i0, i1 = c.index(s0), c.index(s1)
             dv_kmh = self.dv_kmh(ci, s0, s1)
             cap = geom.curve_mph(deg)
-            posted = posted_mph(deg, dv_kmh)
+            # posted with the margin (geom.posting_degrees); ease_limits picks its curves without it, so the merge's
+            # nodes and ids stay as they were, and move.py raises what the margin takes off where it can
+            posted = posted_mph(geom.posting_degrees(P), dv_kmh)
             flag = self.flag_at(ci, (s0 + s1) / 2)
             if all(p[0] in jtracks for p in pieces) and not flag & FLAG_STEEL and flag & FLAG_BRIDGE:
                 flag &= ~FLAG_BRIDGE                # a switch leg is never a wood bridge (FLAG_DROP's note)
@@ -1855,7 +1858,8 @@ class Converter:
             self.say("  warning: convert.py FLAG_DROP's %s: %s" % (sid, why))
         for sid in self.flag_drops["missing"]:   # DV's track changed: the override no longer has its segment
             self.say("  warning: convert.py FLAG_DROP names %s, which the graph no longer has" % sid)
-        return dict(nodes=out_nodes, segments=out_segs, fit_lat=fit_lat, fit_h=fit_h, bore=bore)
+        return dict(nodes=out_nodes, segments=out_segs, fit_lat=fit_lat, fit_h=fit_h, bore=bore,
+                    fit_ids=[sg["id"] for sg in segs])
 
     # ---- turntables: rim ends re-laid to Railroader's 15 m pit, at its stops
     def relay_turntables(self, g):
@@ -1916,7 +1920,7 @@ class Converter:
                 ref = np.concatenate([dvp, line])
                 off = float(np.sqrt(((q[:, None, [0, 2]] - ref[None, :, [0, 2]]) ** 2).sum(-1)).min(1).max())
                 L = geom.length(P)
-                cap5 = max(5, int(math.floor(geom.curve_mph(deg) / 5.0)) * 5)
+                cap5 = max(5, int(math.floor(geom.curve_mph(geom.posting_degrees(P)) / 5.0)) * 5)
                 seg = dict(a=rim, b=far)
                 posted = min(lim + [cap5]) if lim else (cap5 if cap5 < 100 else 0)
                 if posted:
@@ -2000,6 +2004,7 @@ def main(argv=None):
     ap.add_argument("--tol-lat", type=float, default=0.25)   # m; 0.10 is the tighter option
     ap.add_argument("--tol-h", type=float, default=0.05)
     ap.add_argument("--out", default=OUT)
+    ap.add_argument("--no-move", action="store_true", help="dev: skip move.py (the graph as the merge lays it)")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     quiet = os.environ.get("DVRR_QUIET") == "1"   # build.py, without --verbose: two plain lines
@@ -2015,6 +2020,13 @@ def main(argv=None):
     t0 = time.time()
     cv.eased, cv.eased_limits = [], []
     g = cv.build()
+    # the curves the game caps under DV's signs, moved a little off DV's line (move.py); the fit figures follow
+    moved = {} if a.no_move else move.move_curves(cv, g, EASE_SKIP_TRACKS, liner_drift, log=cv.log)
+    for i, sid in enumerate(g["fit_ids"]):
+        if sid in g["segments"] and g["segments"][sid].get("_moved"):
+            g["fit_lat"][i], g["fit_h"][i] = g["segments"][sid]["_fit"]
+            if g["bore"][i] is not None:
+                g["bore"][i] = (sid, g["segments"][sid]["_liner"])
     tts = g["turntables"]
     ind = cv.industries(g)
     segs = g["segments"]
@@ -2036,6 +2048,10 @@ def main(argv=None):
                                      fit_height=stats([y for _, _, y in bores]), liner=stats([b[1] for b, _, _ in bores]))
     report["merged"]["eased"] = list(cv.eased)
     report["merged"]["eased_limits"] = list(cv.eased_limits)
+    moved["beyond_tolerance"] = [dict(id=sid, off_dv=g["fit_lat"][i], off_dv_height=g["fit_h"][i])
+                                 for i, sid in enumerate(g["fit_ids"]) if sid in g["segments"]
+                                 and g["segments"][sid].get("_moved") and over(g["fit_lat"][i], g["fit_h"][i], g["bore"][i])]
+    report["merged"]["moved"] = moved
     report["merged"]["turntable_fit"] = {"%s %s" % k: v for k, v in sorted(cv.tt_fit.items())}
     curv = collections.defaultdict(lambda: dict(over23=[], over38=[]))
     for sid, s in segs.items():

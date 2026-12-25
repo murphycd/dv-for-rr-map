@@ -23,7 +23,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools", "extract"))
-from dvassets import data_dir  # noqa: E402  tools/extract/dvassets.py: DV_DATA, else the default Steam path
+from dvassets import data_dir, load  # noqa: E402  tools/extract/dvassets.py: DV_DATA or Steam's path, Unity reader
 DV = data_dir()
 W3 = DV + "/StreamingAssets/w3/"
 WORK = os.environ.get("DVRR_WORK") or os.path.join(ROOT, "output", "by-hand")   # without it (a step run on its own): output/by-hand
@@ -51,8 +51,7 @@ HMAP_Z0 = 3.5
 
 def _tile_heights(i):
     """Tile i's 513 x 513 int16 heights (row = z, column = x), read from its bundle's raw TerrainData."""
-    import UnityPy  # noqa: E402  (requirements.txt)
-    env = UnityPy.load(W3 + f"terraindata_{i}")
+    env = load(W3 + f"terraindata_{i}")
     for o in env.objects:
         if o.type.name != "TerrainData":
             continue

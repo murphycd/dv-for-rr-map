@@ -1,4 +1,4 @@
-This CC0 dedication covers the author's own code and files in this repository. It does not cover tools/track/search.py and tools/track/routes.py, which reproduce Railroader's route search. It also does not cover anything from Derail Valley or Railroader. Their data belongs to their owners and is not in this repository. The build reads it from the player's own installs.
+This CC0 dedication covers the author's own code and files in this repository. It does not cover tools/track/search.py and tools/track/routes.py, which reproduce Railroader's route search, or tools/track/switchcheck.py, which reproduces its switch build. It also does not cover anything from Derail Valley or Railroader. Their data belongs to their owners and is not in this repository. The build reads it from the player's own installs.
 
 Creative Commons Legal Code
 

@@ -3,7 +3,7 @@
     python -I tools/extract/tracks.py
 
 Reads DerailValley_Data/level520 (the [railway] scene: RailTrack, BezierCurve, BezierPoint, Junction, turntables,
-buffer stops, tunnel portals) read-only with UnityPy, and copies stations.json's yards (tools/extract/stations.py, run
+buffer stops, tunnel portals) read-only (dvassets.load), and copies stations.json's yards (tools/extract/stations.py, run
 first) in beside it. DV_DATA overrides the DerailValley_Data folder; DVRR_WORK sets the work folder.
 
 Writes <work>/export/tracks.json, junctions.json, turntables.json, buffers.json, tunnels.json, yards.json.

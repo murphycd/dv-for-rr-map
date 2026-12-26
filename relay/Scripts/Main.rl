@@ -1,9 +1,11 @@
 // The daily freight refill for the Derail Valley map in Railroader 0.6.3.
 //
 // Once a day, at the interchange service hour (06:00 by default), on the host, it
-//   1. looks at every car once and fixes the removal list before it removes anything: a car is removable when its
-//      waybill is ours (tagged "dv:<game day>"), it isn't owned, its waybill is completed, it has stood 30 s and no
-//      locomotive is coupled to it; aged out when the same holds but the waybill is open, the car is off its origin
+//   1. looks at every car once and fixes the removal list before it removes anything: a car is removable when it is
+//      a delivered refill car (marked "dv.delivered" by clearDelivered and still without a waybill, or with a
+//      completed waybill of ours, tagged "dv:<game day>", that clearDelivered hasn't cleared yet: a save from before
+//      it), it isn't owned, it has stood 30 s, no locomotive is coupled to it and it is no locomotive or tender
+//      itself; aged out when the same holds but the waybill is open, the car is off its origin
 //      track and it has stood in one place off it for more than 7 days. That age counts from the first pass that
 //      found the car where it stands: that pass rewrites the tag to "dv:<that day>@<x>,<z>" (its spot, whole metres),
 //      a later pass that finds it elsewhere rewrites it again, and a pass that finds it back on its origin drops the
@@ -15,19 +17,34 @@
 //   3. spawns cuts of 2 to 10 cars, one a frame, waybilled across the map: loaded from an outbound track to an inbound
 //      track of a yard that takes the cargo, empty from a storage track to a storage track of another yard that loads
 //      that car type. Each origin pool (a yard's outbound tracks for its loaded hauls, its storage tracks for its
-//      empty hauls) is filled toward its own target, set by the map alone: fillShare of the pool's track metres, in
-//      cars of the mean coupled length its hauls draw (carMeters for a car the tables give no length). N is only a
-//      ceiling: spawning never takes live tagged cars, wherever they stand, past N; it changes no target.
+//      empty hauls) is filled toward its own target, set by the map and the game day alone: fillShare of the pool's
+//      track metres, times busyYardFill in a yard busy that day and quietYardFill in the others (busyYardShare of
+//      the yards are busy, picked from the day, so every load of a day picks the same; busyYards), in cars of the
+//      mean coupled length its hauls draw (carMeters for a car the tables give no length). N is only a ceiling:
+//      spawning never takes live refill cars (tagged, or delivered and not yet removed), wherever they stand, past
+//      N; it changes no target.
 //      A destination track's room is its length less the metres taken by the cars standing there and by the cars
 //      billed there still on the way (each car's own length); the reservation is soft. A cut is never placed on a
 //      track where a car is moving or coupled to a locomotive (a cut placed earlier in the same pass may read some
 //      speed as it settles, which doesn't count; a locomotive coupled to it does), and leaves a car length clear
 //      before the next car standing toward the track's open end. A cut that can't be billed is removed again.
+// Between passes, every CLEAR_EVERY s, clearDelivered gives each refill car whose waybill the game has completed
+// (and paid: the game pays first) the mark "dv.delivered" and then no waybill, so a delivered car shows as done; the
+// next pass removes it.
+// Found locomotives and cars (Tables.json foundLocos): once a save, the locomotives of foundLocos.include, one to a
+// location (DV's engine parking tracks and its garages' stubs), then a boxcar of repair parts on each location left
+// (partsCars, partsPerTown) and found Pullman sets (coachSets, coachCars), as foundPlan lays them out from the
+// settings the save keeps (foundSettings); placed only on a track no other car stands on, painted, no railroad name
+// lettered, at foundLocos.condition, out of fuel, nobody's (so off the equipment list) until a player finds one: walks
+// up to it, selects it, couples to it or moves it (lookForFinds). Then it is theirs, lettered with their name. Each
+// spot's cars are recorded beside the due time before anything else is done to them, so a reload never places one
+// twice. The museum's stalls get a name board for each model of the list (museumSigns).
 // The refill's only state is the next due time, kept in the Harbor industry's properties, which are saved with the
 // game, so a load or a time jump past 06:00 runs one refill, never several. The refill doesn't run within
 // loadWaitSeconds (90 s) of a load, since a load resets every car's stopped clock; the speed boards, the first
 // locomotive and the opening balance don't wait for it. In a new Company game (mode Company, no locomotive on the map)
-// it also places a first locomotive, once, a few seconds after the load, marked owned; and a Company game at $0 gets
+// it also places a first locomotive (an SW1 with a full hopper of coal, tank car of diesel and boxcar of repair parts
+// coupled on), once, a few seconds after the load, all marked owned, no waybill; and a Company game at $0 gets
 // openingBalance dollars, once, paid as a delivery to the interchange (openingBalance). Each records that it did
 // beside the due time.
 // A pass runs over many frames: the census reads tracksPerFrame tracks and scanPerFrame cars a frame, the removal
@@ -53,7 +70,8 @@
 // answer the script asks first (stretchClear before placeTrain, and trackBehind too for the first locomotive and the
 // opening balance's car).
 //
-// Settings: Scripts/Config.json (N, fill share, cut sizes, batch, pace, waits, opening balance), read on our own map
+// Settings: Scripts/Config.json (N, fill share and the day's mix, cut sizes, batch, pace, waits, opening balance,
+// found locomotives), read on our own map
 // only. A value of the wrong type, not finite or out of range falls back to its default with a warning; a file that
 // is missing or doesn't parse gives every default and one warning, and top-level keys no setting has (misspellings,
 // say) are named in one info line.
@@ -63,7 +81,8 @@
 // Game calls this relies on (Railroader 0.6.3):
 //   world: isHost, frameTime, gameTime, isWaiting, getMapObject (null for an unknown id), getPropertyObject (throws
 //     for an unregistered id), removeCars (host; takes each car's deletion dependencies too), carAtLocation, getCars,
-//     getBalance, say (a console line to every player), track.getSegment(id).length
+//     getBalance, say (a console line to every player), track.getSegment(id) (null for an unknown id) and its .length,
+//     getPlayerPosition (the host's character, game coordinates), getSelectedCar, getInspectorCar (null for none)
 //   world.placeTrain: outside Sandbox only the host may place, for itself. It throws "Identifier ... not found" for a
 //     car id the game doesn't know, and adds a steam locomotive's tender unless the next id is one it takes. It throws
 //     "Can't place a cut ..." when its walk back over the cut's estimated length finds a car in the way, no track,
@@ -77,10 +96,13 @@
 //     getCarsAtIndustry, getAllIndustryIds, getAllInterchangeIds, getIndustryComponent(id) (throws for an unknown id)
 //     and its .name and .trackSpans, span.getLocationNormalized(0..1)
 //   car: stopped(s) (sim seconds since its speed last fell to 0, false while never set), getCoupledCars (its whole
-//     coupled set, itself included), isLocomotive, length, locationFront, locationRear, speedMph (host set),
-//     properties, waybill (read and write), loadInfo, setLoadPercent(load, fraction 0..1)
+//     coupled set, itself included), isLocomotive, carType ("LD", "LS", "LT"...), length, locationFront,
+//     locationRear, speedMph (host set), properties, waybill (read and write; null clears it), loadInfo,
+//     setLoadPercent(load, fraction 0..1), hasLoad(load) (any quantity)
 //   car.properties: "owned" (host-only), "ops.waybill" (the waybill as the car keeps it, "created" in game seconds),
-//     "handbrake" = true (the key the game's own handbrake control writes; read as a float, applied over 0.001)
+//     "handbrake" = true (the key the game's own handbrake control writes; read as a float, applied over 0.001),
+//     "_condition" (host-only, 0..1), "style" ({id: paint scheme, styles: {selector: {property: value}}}, as the
+//     game's customize window writes it)
 //   Waybill(created, origin, destination, pay, completed, tag, graceDays) and its fields; tag is null when empty
 //   Location(segment, end, distance), location + metres (never throws: it stops at the track's end, and takes a
 //     switch from its points the way it is lined and from a leg whatever the lining; a negative number moves back),
@@ -101,15 +123,41 @@ let CONFIG_FILE = "Scripts/Config.json"
 let KEY_DUE = "dv.refill.due"
 let KEY_LOCO = "dv.firstLoco"
 let DAY_SECONDS = 86400.0
+// On a refill car once clearDelivered has cleared its completed waybill: the game day it did. The 06:00 pass removes
+// the cars that have it and still have no waybill.
+let KEY_DELIVERED = "dv.delivered"
+// Found locomotives: on the state industry, KEY_FOUND_SPOT + a spot's id holds the ids of the cars placed there (once
+// a save); on each of those cars KEY_FOUND holds the spot's id, and KEY_FOUND_DAY the game day a player found it.
+let KEY_FOUND_SPOT = "dv.foundLoco."
+let KEY_FOUND = "dv.foundLoco"
+let KEY_FOUND_DAY = "dv.found"
+// The found coaches are spots too (tab foundLocos.coaches, ids "coaches-..."), with the same keys. The Harbor's set is
+// the player's from the start: KEY_HB_COACHES holds its cars' ids, placed with the first locomotive.
+let KEY_HB_COACHES = "dv.harborCoaches"
+// Each loco service's repair parts store, set to partsStart once a save: KEY_PARTS + the station's industry id, on
+// the state industry, says it was (the game's start is a quarter of the store; Tables.json partsFull has each
+// store's room, its maxStorage). The key's name is from when the stores started full; old saves have it.
+let KEY_PARTS = "dv.partsFull."
+let PARTS_LOAD = "rr/repair-parts"
+// A save's own found settings (foundSettings), and the index of the museum's name boards (museumSigns).
+let KEY_FOUND_CFG = "dv.foundCfg."
+let KEY_MUSEUM_SIGNS = "dv.museumSigns.keys"
 
 // Defaults for every Config.json key, so an old or partial file still works.
 let DEFAULTS = {
     "enabled": true,
-    // A ceiling on live tagged cars, for frame time: spawning never takes them past it. It sets no target.
-    "capN": 750,
-    // The share of each origin pool's track metres the refill fills, in cars of its hauls' mean coupled length.
-    // On DV's map 0.25 aims at about 660; room lets about 620 spawn.
+    // A ceiling on live refill cars (tagged, or delivered and not yet removed), for frame time: spawning never takes
+    // them past it. It sets no target. DV's map fills to about 1,000 with the defaults (destination room ends it),
+    // 1,060 at most on mornings nobody delivers; 1,300 leaves room for the cars players keep.
+    "capN": 1300,
+    // The share of each origin pool's track metres the refill fills, in cars of its hauls' mean coupled length,
+    // times the yard's fill for the day: each morning busyYardShare of the yards (picked from the game day, so a
+    // reload picks the same) take busyYardFill, the rest quietYardFill. On DV's map the day's targets add up to
+    // 1,440 to 1,820; poolRoomShare of each destination pool's metres lets about 960 to 1,050 spawn on a fresh map.
     "fillShare": 0.25,
+    "busyYardShare": 0.5,
+    "busyYardFill": 3.5,
+    "quietYardFill": 1.5,
     "poolRoomShare": 0.7,
     "carMeters": 14.0,
     "cutMin": 2,
@@ -135,9 +183,28 @@ let DEFAULTS = {
     "survivorBrakeEvery": 3,
     "loadedBrakeWeight": 3,
     "placeFailsPerPool": 6,
-    "firstLoco": {"enabled": true, "cars": ["rr/ld-gp9"]},
+    // A new Company game's starter consist, once: an SW1, full of diesel, and a hopper of coal, a tank car of diesel
+    // and a boxcar of repair parts, all the player's, no waybill (STARTER_LOADS fills each car by its type). coaches:
+    // the Harbor's Pullman cars too (harborCoaches), foundLocos.coachCars of them.
+    "firstLoco": {"enabled": true, "cars": ["rr/ld-sw1", "rr/ht-hopper01", "rr/tm-tankcar01", "rr/xm-boxcar02"],
+                  "coaches": true},
+    // Locomotives and cars parked around the map once a save (Tables.json foundLocos), nobody's until a player finds
+    // one: within findMetres of it (0: not by walking up), selecting it, coupling to it or moving it. condition 0..1
+    // (0 is 0%), emptyFuel empties its fuel, coal and water. include: the locomotives (car ids; a repeat is placed
+    // when a location is left for it), one a location; partsCars boxcars of repair parts on the locations left, at
+    // most partsPerTown a town; coachSets of the four found Pullman sets, coachCars cars each; fuel: the museum's coal hoppers and diesel tank cars. Kept with the save
+    // the first time found cars are placed (foundSettings). The default list: each diesel once, each steam letter
+    // class's least powerful, and the K-28T tank (tools/tables/build.py FOUND_INCLUDE, which says the same).
+    "foundLocos": {"enabled": true, "condition": 0.0, "emptyFuel": true, "findMetres": 30.0,
+                   "include": ["rr/ld-f7a", "rr/ld-f7b", "rr/ld-gp9", "rr/ld-sd7", "rr/ld-sw1", "rr/ls-440-a23",
+                               "rr/ls-284-b65", "rr/ls-280-c25", "rr/ls-2100-d46", "rr/ls-2102-f71", "rr/ls-262-g16",
+                               "rr/ls-282-k35", "rr/ls-2442-l27", "rr/ls-462-p18", "rr/ls-060-s23", "rr/ls-460-t17",
+                               "rr/ls-282-k28t"],
+                   "partsCars": 3, "partsPerTown": 2, "coachSets": 4, "coachCars": 3, "fuel": true},
     // Dollars a new Company game opens with, paid once a save as a delivery to the interchange; 0 for none.
     "openingBalance": 10000,
+    // Pounds of repair parts each loco service's store starts with (its room is 100,000 lb, the 50 T the game shows).
+    "partsStart": 15000,
     "logEachCut": false,
     // Not in Config.json; add a "test" block there to set them. refillNow: one refill as soon as the load wait is
     // over, whatever the hour; noRefill: no refill at all. One more key is read when the block has it: verboseStats,
@@ -157,6 +224,11 @@ var ownPlaced = {}
 var noSlot = {}
 // What nextFrame throws when it finds the world gone; pollOnce takes it as "stop here, say nothing more".
 let WORLD_GONE = "dv-refill: the world is gone"
+var clearedSincePass = 0   // waybills clearDelivered cleared since the last pass, for its stats
+var foundCache = []        // the found locomotives nobody has found yet (Car objects), for lookForFinds
+var foundOff = {}          // the game calls lookForFinds asks that threw once this load: not asked again
+var foundPlacedAt = {}     // found locomotive id -> the frame time it was placed this load
+var foundPlanCache = null  // what this save places (foundPlan), worked out once a load
 var sliceStart = 0.0   // when the pass in hand last got the frame
 var worstSlice = 0.0   // its longest stretch of work within one frame, in seconds
 
@@ -210,6 +282,11 @@ func onWorldLoad(ctx) {
     cfg = files["cfg"]
     tab = seen["tab"]
     noSlot = {}
+    foundCache = []
+    foundOff = {}
+    foundPlacedAt = {}
+    foundPlanCache = null
+    clearedSincePass = 0
     try {
         setup = buildSetup()
     } catch error {
@@ -223,10 +300,18 @@ func onWorldLoad(ctx) {
     }
     var trackCount = setup["trackIds"].count
     var n = cfg["capN"]
-    log.info("\(PREFIX) watching \(trackCount) tracks in \(setup["yardIds"].count) yards; fill target \(setup["fillTarget"]) cars, capN \(n), cuts \(cfg["cutMin"])-\(cfg["cutMax"]), batch \(cfg["batchCars"]), \(cfg["framesPerCut"]) frame(s) a cut")
+    log.info("\(PREFIX) watching \(trackCount) tracks in \(setup["yardIds"].count) yards; today \(setup["busy"].keys().count) busy; fill target \(setup["fillTarget"]) cars, capN \(n), cuts \(cfg["cutMin"])-\(cfg["cutMax"]), batch \(cfg["batchCars"]), \(cfg["framesPerCut"]) frame(s) a cut")
     var note = capNote(setup["fillTarget"], n)
     if note != null {
         log.info("\(PREFIX) \(note)")
+    }
+    if !cfg["foundLocos"]["enabled"] {
+        // no found cars: the museum's name boards go too
+        try {
+            museumSigns(world.getPropertyObject(tab["stateIndustry"]), false)
+        } catch error {
+            log.error("\(PREFIX) museum signs: \(error)")
+        }
     }
     testHook("loaded", setup)
     watcher = Coroutine(() => {
@@ -241,18 +326,24 @@ func onWorldUnload(ctx) {
     watcher = null
     setup = null
     probeId = null
+    foundCache = []
+    foundOff = {}
+    foundPlacedAt = {}
+    foundPlanCache = null
     // Nothing of the pack is kept past the world it was read for.
     cfg = null
     tab = null
     noSlot = {}
 }
 
-// The load's note when the pools' targets add up to more than capN, so the cap, not the map, ends the fill; else null.
+// The load's note when the pools' targets add up to more than capN; else null. The targets only bound the fill:
+// it also stops when the hauls' destination tracks have no room left, which on DV's map comes first (960 to 1,050
+// cars against targets of 1,438 to 1,819), and the note says so.
 func capNote(fillTarget, n) {
     if fillTarget <= n {
         return null
     }
-    return "fill target \(fillTarget) cars is over capN \(n), so spawning stops at \(n)"
+    return "today's fill target \(fillTarget) cars is over capN \(n): the fill stops when destination tracks run out of room, at \(n) cars at most"
 }
 
 // ---- files and map ----
@@ -320,7 +411,7 @@ func mergeConfig(loaded, warnings) {
     for k in loaded.keys() {
         merged[k] = loaded[k]
     }
-    for k in ["pay", "firstLoco", "test"] {
+    for k in ["pay", "firstLoco", "foundLocos", "test"] {
         var d = {}
         for j in DEFAULTS[k].keys() {
             d[j] = DEFAULTS[k][j]
@@ -345,16 +436,22 @@ func mergeConfig(loaded, warnings) {
 // hold the refill off for a whole session.
 let CONFIG_RULES = {
     "capN": ["int", 0, 100000], "fillShare": ["num>", 0, 1], "poolRoomShare": ["num>", 0, 1],
+    "busyYardShare": ["num", 0, 1], "busyYardFill": ["num", 0, 20], "quietYardFill": ["num", 0, 20],
     "carMeters": ["num", 1, 100], "cutMin": ["int", 1, 100], "cutMax": ["int", 1, 100],
     "batchCars": ["int", 0, 100000], "framesPerCut": ["int", 0, 600], "removePerFrame": ["int", 0, 100000],
     "scanPerFrame": ["int", 0, 100000], "tracksPerFrame": ["int", 0, 100000], "loadWaitSeconds": ["num", 0, 100000000],
     "pollSeconds": ["num", 0.1, 3600], "stoppedSeconds": ["num", 0, 86400], "ageOutDays": ["num>", 0, 36500],
     "handbrakeEveryLoaded": ["int", 0, 1000], "survivorBrakeEvery": ["int", 1, 1000],
     "loadedBrakeWeight": ["num", 1, 1000], "placeFailsPerPool": ["int", 1, 1000], "enabled": ["bool"],
-    "firstFillOnNewGame": ["bool"], "logEachCut": ["bool"], "openingBalance": ["int", 0, 1000000000]
+    "firstFillOnNewGame": ["bool"], "logEachCut": ["bool"], "openingBalance": ["int", 0, 1000000000],
+    "partsStart": ["int", 0, 100000]
 }
 let PAY_RULES = {"loadedBase": ["num", 0, 1000000], "loadedPerMile": ["num", 0, 1000000],
                  "emptyBase": ["num", 0, 1000000], "emptyPerMile": ["num", 0, 1000000], "zero": ["bool"]}
+let FOUND_RULES = {"enabled": ["bool"], "condition": ["num", 0, 1], "emptyFuel": ["bool"], "findMetres": ["num", 0, 1000],
+                   "include": ["ids"], "partsCars": ["int", 0, 100], "partsPerTown": ["int", 0, 100],
+                   "coachSets": ["int", 0, 4], "coachCars": ["int", 1, 20], "fuel": ["bool"]}
+let FIRST_RULES = {"coaches": ["bool"]}
 
 // The value made to fit the rule (a whole Float becomes an Integer), or null when it can't be. A NaN fails every
 // comparison and an infinity is past every limit, so neither fits.
@@ -365,6 +462,12 @@ func fitRule(v, rule) {
             return v
         }
         return null
+    }
+    if kind == "ids" {
+        if !(v is Array) || !v.filter((x) => !(x is String)).isEmpty {
+            return null
+        }
+        return v
     }
     if !(v is Integer) && !(v is Float) {
         return null
@@ -407,6 +510,9 @@ func ruleText(rule) {
     if kind == "bool" {
         return "true or false"
     }
+    if kind == "ids" {
+        return "a list of car ids in quotes"
+    }
     if kind == "int" {
         return "a whole number from \(rule[1]) to \(rule[2])"
     }
@@ -420,6 +526,8 @@ func ruleText(rule) {
 func checkConfig(m, warnings) {
     checkRules(m, DEFAULTS, CONFIG_RULES, "", warnings)
     checkRules(m["pay"], DEFAULTS["pay"], PAY_RULES, "pay.", warnings)
+    checkRules(m["foundLocos"], DEFAULTS["foundLocos"], FOUND_RULES, "foundLocos.", warnings)
+    checkRules(m["firstLoco"], DEFAULTS["firstLoco"], FIRST_RULES, "firstLoco.", warnings)
     if m["cutMax"] < m["cutMin"] {
         warnings.add("cutMax \(m["cutMax"]) is below cutMin \(m["cutMin"]); using \(m["cutMin"]) for both")
         m["cutMax"] = m["cutMin"]
@@ -515,17 +623,25 @@ func buildSetup() {
         jn += 1
         s["emptyFrom"][job["from"]].add(job)
     }
-    poolTargets(s)
+    poolTargets(s, dayOf(world.gameTime))
     return s
 }
 
-// Each origin pool's target in cars, from the map alone: fillShare of the pool's track metres over the mean coupled
-// length of the cars its hauls draw (each haul's cars evenly, then its hauls evenly; carMeters for a car the tables
-// give no length). Sets s.poolTarget ("yard/role" -> cars) and s.fillTarget, their sum. N plays no part.
-func poolTargets(s) {
+// Each origin pool's target in cars for the game day, from the map and the day alone: the yard's fill share for
+// the day (fillShare x busyYardFill on a busy day, x quietYardFill on a quiet one; busyYards) of the pool's track
+// metres over the mean coupled length of the cars its hauls draw (each haul's cars evenly, then its hauls evenly;
+// carMeters for a car the tables give no length). Sets s.poolTarget ("yard/role" -> cars), s.fillTarget, their sum,
+// s.busy (yard -> true) and s.targetDay. N plays no part. tools/tables/build.py pool_targets does the same.
+func poolTargets(s, day) {
     s["poolTarget"] = {}
+    s["busy"] = busyYards(s["yardIds"], day)
+    s["targetDay"] = day
     var total = 0
     for y in s["yardIds"] {
+        var share = cfg["fillShare"] * cfg["quietYardFill"]
+        if s["busy"].has(y) {
+            share = cfg["fillShare"] * cfg["busyYardFill"]
+        }
         for kind in ["loaded", "empty"] {
             var jobs = kind == "loaded" ? s["loadedFrom"][y] : s["emptyFrom"][y]
             var role = kind == "loaded" ? "outbound" : "storage"
@@ -546,12 +662,40 @@ func poolTargets(s) {
                 continue
             }
             var key = "\(y)/\(role)"
-            var target = math.round(cfg["fillShare"] * (s["poolMeters"][key] ?? 0.0) / (lenSum / counted)) as Integer
+            var target = math.round(share * (s["poolMeters"][key] ?? 0.0) / (lenSum / counted)) as Integer
             s["poolTarget"][key] = target
             total += target
         }
     }
     s["fillTarget"] = total
+}
+
+// A number for the yard at place i of the tables' yards on the game day, the same on every load: three rounds of
+// x * x + 12345 modulo a prime under the square root of 2^31, so no product passes Relay's 32-bit whole numbers
+// (they throw on overflow). tools/tables/build.py day_hash is the same.
+let DAY_P = 46337
+func dayHash(day, i) {
+    var x = ((day % DAY_P) * 7919 + (i + 1) * 997 + 101) % DAY_P
+    for r in 0..<3 {
+        x = (x * x + 12345) % DAY_P
+    }
+    return x
+}
+
+// The yards busy on the game day (yard -> true): the round(n x busyYardShare) with the lowest dayHash, ties by place.
+func busyYards(yardIds, day) {
+    var k = math.floor(yardIds.count * cfg["busyYardShare"] + 0.5) as Integer
+    var places = []
+    for i in 0..<yardIds.count {
+        places.add(i)
+    }
+    var order = places.sortedBy((i) => dayHash(day, i) * 1000 + i)
+    var out = {}
+    var n = math.min(k, order.count) as Integer
+    for j in 0..<n {
+        out[yardIds[order[j]]] = true
+    }
+    return out
 }
 
 // A track is a run of segments from its stub end inward (Tables.json "parts": segment, farEnd = the segment's end
@@ -592,7 +736,11 @@ func inwardAt(segment, farEnd, d) {
 
 // The location at u metres along the track, facing inward (the way placeTrain lays a cut back from).
 func locationAt(cid, u) {
-    var parts = setup["parts"][cid]
+    return locationOn(setup["parts"][cid], u)
+}
+
+// The same on a run of parts (partsOf).
+func locationOn(parts, u) {
     var pick = parts[parts.count - 1]
     for p in parts {
         if u <= p["u0"] + (p["to"] - p["from"]) {
@@ -732,6 +880,14 @@ func pollOnce(st) {
             st["locoDone"] = true
         }
     }
+    if !(st["partsDone"] ?? false) && sinceLoad >= 5.0 {
+        st["partsDone"] = true
+        try {
+            fillParts(props)
+        } catch error {
+            log.error("\(PREFIX) repair parts: \(error); not trying again until the next load")
+        }
+    }
     if !st["moneyDone"] && sinceLoad >= 5.0 {
         var moneyDone = true
         try {
@@ -743,8 +899,28 @@ func pollOnce(st) {
             st["moneyDone"] = true
         }
     }
+    // The found locomotives: placed one a poll once the first locomotive is settled, then watched for a player.
+    if cfg["foundLocos"]["enabled"] && !(st["foundDone"] ?? false) && (st["locoDone"] ?? false) && sinceLoad >= 8.0 {
+        var foundDone = true
+        try {
+            foundDone = foundStep(st, props)
+        } catch error {
+            log.error("\(PREFIX) found locomotives: \(error); not placing more until the next load")
+        }
+        if foundDone {
+            st["foundDone"] = true
+        }
+    }
+    if !foundCache.isEmpty {
+        try {
+            lookForFinds(props)
+        } catch error {
+            log.error("\(PREFIX) found locomotives: looking for players failed: \(error)")
+        }
+    }
     testHook("poll", {"sinceLoad": sinceLoad})
     if sinceLoad < cfg["loadWaitSeconds"] {
+        clearIfDue(st)
         return null
     }
     var reason = null
@@ -755,6 +931,7 @@ func pollOnce(st) {
         reason = "due"
     }
     if reason == null || kvBool(cfg["test"]["noRefill"]) {
+        clearIfDue(st)
         return null
     }
     var dueWas = st["due"]
@@ -783,6 +960,27 @@ func pollOnce(st) {
     log.info("\(PREFIX) next refill due \(clock(st["due"]))")
 }
 
+// Delivered refill cars lose their completed waybill within CLEAR_EVERY s (clearDelivered), in a poll that runs no
+// pass: a pass's census takes completed waybills itself, and its frames stay paced as they were.
+func clearIfDue(st) {
+    if world.frameTime < (st["clearAt"] ?? 0.0) {
+        return null
+    }
+    st["clearAt"] = world.frameTime + CLEAR_EVERY
+    var failed = null
+    try {
+        clearDelivered()
+    } catch error {
+        failed = error
+    }
+    if failed == WORLD_GONE {
+        log.info("\(PREFIX) stopped as the world unloads")
+        st["stop"] = true
+    } else if failed != null {
+        log.error("\(PREFIX) clearing delivered waybills failed, going on: \(failed)")
+    }
+}
+
 // The zero-based game day of a time in world.gameTime's seconds: the day tags carry, and the "day" of a pass's stats.
 func dayOf(t) {
     return math.floor(t / DAY_SECONDS) as Integer
@@ -803,6 +1001,11 @@ func clock(t) {
 
 func refill(reason, dueWas, sinceLoad) {
     var stats = {"pass": passCount, "reason": reason, "day": dayOf(world.gameTime)}
+    // Today's targets: which yards are busy follows from the game day alone, so every load of the day agrees.
+    poolTargets(setup, stats["day"])
+    stats["busyYards"] = setup["busy"].keys().count
+    stats["waybillsCleared"] = clearedSincePass
+    clearedSincePass = 0
     testHook("beforePass", stats)
     var t0 = realtimeSinceStartup()
     sliceStart = t0
@@ -816,6 +1019,7 @@ func refill(reason, dueWas, sinceLoad) {
     var t2 = realtimeSinceStartup()
     stats["removeMs"] = math.round((t2 - t1) * 1000.0) as Integer
     spawnCuts(census, stats)
+    ownPlaced = {}
     var t3 = realtimeSinceStartup()
     stats["spawnMs"] = math.round((t3 - t2) * 1000.0) as Integer
     stats["totalMs"] = math.round((t3 - t0) * 1000.0) as Integer
@@ -836,7 +1040,7 @@ func refill(reason, dueWas, sinceLoad) {
         parts.add("\(k)=\(v.replace(" ", "_"))")
     }
     log.info("\(PREFIX) stats \(parts.join(" "))")
-    log.info("\(PREFIX) refill \(passCount) (\(reason)) \(clock(world.gameTime)), due \(clock(dueWas)): removed \(stats["removed"]) (\(stats["removedCompleted"]) completed, \(stats["removedAged"]) aged out), handbrakes \(stats["handbrakes"]), spawned \(stats["spawned"]) in \(stats["cuts"]) cuts; live \(stats["live"]) of capN \(cfg["capN"])")
+    log.info("\(PREFIX) refill \(passCount) (\(reason)) \(clock(world.gameTime)), due \(clock(dueWas)): removed \(stats["removed"]) (\(stats["removedCompleted"]) delivered, \(stats["removedAged"]) aged out), handbrakes \(stats["handbrakes"]), spawned \(stats["spawned"]) in \(stats["cuts"]) cuts; live \(stats["live"]) of capN \(cfg["capN"])")
     testHook("afterPass", stats)
     return stats
 }
@@ -921,17 +1125,19 @@ func takeCensus(stats) {
     }
     var remove = []
     var removeIds = {}
+    var delivered = {}    // removal-listed car -> true when it is one of ours delivered and cleared (no waybill)
     var lenOf = {}        // removal-listed car -> its metres, read while it is still there
     var remark = []       // {car, tag, newTag}: open cars off their origin at a new spot, or back on it with a spot
     var hasLoco = {}
     var billed = {}       // destination track -> metres of open tagged cars billed there and not standing there
     var openOnTrack = {}  // origin-capable track -> open tagged cars standing on it
     var tagged = 0
+    var marked = 0
     var open = 0
     var completed = 0
     var aged = 0
     var removable = 0
-    var kept = {"owned": 0, "moving": 0, "loco": 0}
+    var kept = {"owned": 0, "moving": 0, "loco": 0, "engine": 0}
     var scanPerFrame = cfg["scanPerFrame"]
     var i = 0
     for c in world.getCars(null) {
@@ -941,6 +1147,27 @@ func takeCensus(stats) {
         }
         var wb = c.waybill
         if wb == null {
+            // Delivered and cleared by clearDelivered (marked): ours until it goes. A car whose waybill is back
+            // (someone billed it again) isn't, and is left alone.
+            if c.properties[KEY_DELIVERED] == null {
+                continue
+            }
+            if isEngine(c) {
+                // No refill car is one; the mark would be someone else's doing. Never removed, never counted.
+                kept["engine"] = kept["engine"] + 1
+                continue
+            }
+            marked += 1
+            var why = keepReason(c, stoppedFor, hasLoco)
+            if why != null {
+                kept[why] = kept[why] + 1
+                continue
+            }
+            remove.add(c)
+            removeIds[c.id] = true
+            delivered[c.id] = true
+            lenOf[c.id] = carMetres(c)
+            removable += 1
             continue
         }
         var tag = wb.tag
@@ -962,7 +1189,9 @@ func takeCensus(stats) {
         }
         var candidate = wb.completed
         var isAged = false
-        if !wb.completed && here != wb.origin {
+        // A car a player owns is never re-tagged (nor removed: keepReason).
+        var mine = kvBool(c.properties["owned"])
+        if !wb.completed && here != wb.origin && !mine {
             // Off its origin: aged by the days it has stood at the spot its tag records, never by its spawn day. A
             // car at a new spot (or with no spot yet) gets today's spot in its tag and starts its days again.
             var mark = parseTag(tag, prefix)
@@ -970,29 +1199,24 @@ func takeCensus(stats) {
             if spot != null {
                 var same = mark["x"] != null && math.abs(spot[0] - mark["x"]) <= SPOT_METRES && math.abs(spot[1] - mark["z"]) <= SPOT_METRES
                 if !same {
-                    remark.add({"car": c, "tag": tag, "newTag": spotTag(prefix, today, spot)})
+                    remark.add({"car": c, "tag": tag, "newTag": spotTag(prefix, today, spot), "completed": wb.completed})
                 } else if mark["day"] != null && today - mark["day"] > ageDays {
                     candidate = true
                     isAged = true
                 }
             }
-        } else if !wb.completed && tag.contains("@") {
+        } else if !wb.completed && tag.contains("@") && !mine {
             // Back on its origin: the spot is dropped, so a later move starts a fresh count.
             remark.add({"car": c, "tag": tag, "newTag": "\(prefix)\(today)"})
         }
         if !candidate {
             continue
         }
-        if kvBool(c.properties["owned"]) {
-            kept["owned"] = kept["owned"] + 1
-            continue
-        }
-        if !c.stopped(stoppedFor) {
-            kept["moving"] = kept["moving"] + 1
-            continue
-        }
-        if coupledToLocomotive(c, hasLoco) {
-            kept["loco"] = kept["loco"] + 1
+        // A completed waybill clearDelivered hasn't cleared yet (a save from before it, 1.0.0 or 1.1.0, or a car
+        // delivered since its last look) goes the same way, once.
+        var why = keepReason(c, stoppedFor, hasLoco)
+        if why != null {
+            kept[why] = kept[why] + 1
             continue
         }
         remove.add(c)
@@ -1006,26 +1230,59 @@ func takeCensus(stats) {
     }
     stats["cars"] = i
     stats["tagged"] = tagged
+    stats["delivered"] = marked
     stats["open"] = open
     stats["completed"] = completed
     stats["keptOwned"] = kept["owned"]
     stats["keptMoving"] = kept["moving"]
     stats["keptLoco"] = kept["loco"]
+    stats["keptEngine"] = kept["engine"]
     return {
-        "remove": remove, "removeIds": removeIds, "removedCompleted": removable, "removedAged": aged,
+        "remove": remove, "removeIds": removeIds, "delivered": delivered, "removedCompleted": removable,
+        "removedAged": aged,
         "lenOf": lenOf, "remark": remark,
         "carTrack": carTrack, "standing": standing, "billed": billed, "openOnTrack": openOnTrack,
-        "tagged": tagged, "today": today
+        "tagged": tagged + marked, "today": today
     }
+}
+
+// Why the census keeps a car it would remove, or null: owned, moving (not stopped stoppedFor s), coupled to a
+// locomotive, or a locomotive, a tender or a found locomotive itself (which no refill car is; the test is a guard).
+func keepReason(c, stoppedFor, hasLoco) {
+    if isEngine(c) {
+        return "engine"
+    }
+    if kvBool(c.properties["owned"]) {
+        return "owned"
+    }
+    if !c.stopped(stoppedFor) {
+        return "moving"
+    }
+    if coupledToLocomotive(c, hasLoco) {
+        return "loco"
+    }
+    return null
+}
+
+// Whether the car is a locomotive, a tender (car type "L..."), one of the found locomotives' cars, or a passenger
+// car (car type "P...": coach, combine), none of which is ever the refill's: the census keeps it, clearDelivered
+// leaves its waybill, no cut goes past it and no handbrake goes on it (notOurs).
+func isEngine(c) {
+    if c.isLocomotive || c.properties[KEY_FOUND] != null {
+        return true
+    }
+    var t = c.carType
+    return t is String && (t.startsWith("L") || t.startsWith("P"))
 }
 
 // Rewrites the tag of each car the census listed: today's spot for one off its origin at a new spot, no spot for one
 // back on its origin. All else stays: origin, destination, pay, grace days, and the created time the car keeps
-// (ops.waybill). None of these cars is on the removal list (their waybills are open and their days start today).
-// The census can be stale by the time a car's turn comes, since this yields between batches and the game goes on
-// meanwhile, so each waybill is read again in the same frame as its write: one that has completed since the census,
-// or whose tag is no longer the one the census saw (so maybe no longer ours), is left alone. Writing a completed
-// waybill back as open could pay it again on its next arrival.
+// (ops.waybill), and whether it is completed. None of these cars is on
+// the removal list (their days start today). The census can be stale by the time a car's turn comes, since this
+// yields between batches and the game goes on meanwhile, so each waybill is read again in the same frame as its
+// write: one whose completed flag has changed since the census, or whose tag is no longer the one the census saw (so
+// maybe no longer ours), is left alone. Writing a completed waybill back as open could pay it again on its next
+// arrival.
 func remarkSpots(census, stats) {
     var done = 0
     var cleared = 0
@@ -1037,7 +1294,8 @@ func remarkSpots(census, stats) {
         try {
             var c = r["car"]
             var wb = c.waybill
-            if wb == null || wb.completed || wb.tag != r["tag"] {
+            if wb == null || wb.completed != (r["completed"] == true) || wb.tag != r["tag"] ||
+               kvBool(c.properties["owned"]) {
                 skipped += 1
             } else {
                 var created = world.gameTime
@@ -1048,7 +1306,7 @@ func remarkSpots(census, stats) {
                         created = f
                     }
                 }
-                c.waybill = Waybill(created, wb.origin, wb.destination, wb.paymentOnArrival, false, r["newTag"], wb.graceDays)
+                c.waybill = Waybill(created, wb.origin, wb.destination, wb.paymentOnArrival, wb.completed, r["newTag"], wb.graceDays)
                 if r["newTag"].contains("@") {
                     done += 1
                 } else {
@@ -1100,6 +1358,7 @@ func coupledToLocomotive(c, memo) {
 func removeListed(census, stats) {
     var remove = census["remove"]
     var removeIds = census["removeIds"]
+    var delivered = census["delivered"] ?? {}
     // The cars that stay in a coupled set that loses cars, found before anything goes, and which cars of those sets
     // are moving now, before anything goes (a train at work; brakeSurvivors leaves its piece alone). A car whose set
     // can't be read is kept (off the list) and the others go on. scanPerFrame sets read a frame.
@@ -1166,7 +1425,8 @@ func removeListed(census, stats) {
         for c in remove.slice(k, k + perFrame) {
             var ok = false
             try {
-                ok = !kvBool(c.properties["owned"]) && math.abs(c.speedMph) < 0.05 && !coupledToLocomotive(c, memo)
+                ok = !kvBool(c.properties["owned"]) && math.abs(c.speedMph) < 0.05 && !coupledToLocomotive(c, memo) &&
+                     !isEngine(c) && !(delivered.has(c.id) && c.waybill != null)
             } catch error {
                 ok = false
             }
@@ -1257,18 +1517,24 @@ func brakeSurvivors(survivors, movingBefore) {
     return {"braked": braked, "leftAlone": leftAlone}
 }
 
-// The brakes set on the piece, or -1 when it has a locomotive or was moving and is left alone.
+// The brakes set on the piece, or -1 when it has a locomotive or was moving and is left alone. Only our cars get
+// brakes: a car that isn't ours (notOurs: a player's, say, that a removed car stood coupled to) is never touched, and
+// doesn't count toward the every-th; a piece with none of ours left is left alone.
 func brakePiece(s, done, every, loadedWeight, movingBefore) {
     var braked = 0
-    var piece = s.getCoupledCars()
+    var all = s.getCoupledCars()
     var working = false
-    for x in piece {
+    var prefix = cfg["tagPrefix"]
+    var piece = []
+    for x in all {
         done[x.id] = true
         if x.isLocomotive || movingBefore.has(x.id) {
             working = true
+        } else if !notOurs(x, prefix) {
+            piece.add(x)
         }
     }
-    if working {
+    if working || piece.isEmpty {
         return -1
     }
     var count = 0.0
@@ -1535,7 +1801,6 @@ func spawnCuts(census, stats) {
     stats["busyTracks"] = busy.keys().count
     stats["live"] = n - capLeft
     stats["fillTarget"] = setup["fillTarget"]
-    ownPlaced = {}
     var shorts = []
     for p in pools {
         shorts.add("\(p["yard"])-\(p["kind"]):\(p["have"])/\(p["target"])")
@@ -1733,11 +1998,14 @@ func largestFit(p, def, standing, busy, margin) {
 // (coupledToLocomotive, which counts a car it can't enumerate as coupled). For a car this pass placed (ownPlaced) the
 // speed isn't asked, since a fresh cut can read a little speed while it settles, but a locomotive coupled to it still
 // makes the track busy. With memo null, busy is not asked. A car end that is off the track's segments is taken to
-// lie just past the end of the track that the car's other end is nearer. Returns {span, taken, busy}.
+// lie just past the end of the track that the car's other end is nearer. A car that isn't ours (notOurs: a player's,
+// or anyone's without our tag) takes the track from it to the open end as well, so no cut goes between it and the
+// way out: a new cut only ever stands behind it, toward the stub end. Returns {span, taken, busy}.
 func lookAt(cid, memo) {
     var t = tab["tracks"][cid]
     var span = t["length"]
     var taken = []
+    var prefix = cfg["tagPrefix"]
     for c in world.ops.getCarsAtIndustry(t["industry"]) {
         if memo != null && isWorking(c, memo) {
             return {"span": span, "taken": [], "busy": true}
@@ -1753,9 +2021,30 @@ func lookAt(cid, memo) {
         if b == null {
             b = a < span / 2.0 ? -1.0 : span + 1.0
         }
-        taken.add([math.min(a, b) - 1.0, math.max(a, b) + 1.0])
+        var hi = math.max(a, b) + 1.0
+        if notOurs(c, prefix) {
+            hi = math.max(hi, span + 1.0)
+        }
+        taken.add([math.min(a, b) - 1.0, hi])
     }
     return {"span": span, "taken": taken.sortedBy((x) => x[0]), "busy": false}
+}
+
+// Whether the refill must leave the car be: a car a player owns (bought, the starter cars, a found locomotive they
+// claimed), a locomotive, tender or passenger car (isEngine), or any car with neither our tag on its waybill nor
+// our delivered mark. A car this pass placed is ours.
+func notOurs(c, prefix) {
+    if ownPlaced.has(c.id) {
+        return false
+    }
+    if kvBool(c.properties["owned"]) || isEngine(c) {
+        return true
+    }
+    if c.properties[KEY_DELIVERED] != null {
+        return false
+    }
+    var wb = c.waybill
+    return wb == null || wb.tag == null || !wb.tag.startsWith(prefix) || wb.tag == MONEY_TAG
 }
 
 // Whether the car marks a train at work: moving (not asked of a car this pass placed) or coupled to a locomotive.
@@ -1902,8 +2191,14 @@ let LOCO_M = {
 // locomotive with its tender, the B65's 30.7 m, and a metre, rounded up. Only a guess: where the game's own test
 // finds it short, placeTrain throws at that spot and the next is tried.
 let LOCO_METRES = 32.0
-// The spots tried, 30 m apart from the tables' engine spot.
+// The spots tried, 30 m apart: the first with the consist's tail 3 m in from the buffer the tables' engine spot is
+// measured from (the spot itself when it is further in), and only spots whose head stays on the spot's own track
+// (its segments' id before the first "."), so the consist never reaches the switch at its other end.
 let LOCO_SPOTS = 4
+// The load each car of the first consist is filled with, by its car type, to the game's capacity; a car type not
+// listed stays as placeTrain leaves it.
+let STARTER_LOADS = {"LD": "rr/diesel-fuel", "HT": "rr/coal", "HM": "rr/coal", "TM": "rr/diesel-fuel",
+                     "XM": "rr/repair-parts"}
 
 // The metres the cars of firstLoco.cars take as placeTrain lays them, no less than the game's own estimate for the
 // base game's cars (the cars' lengths and the gaps between them, at most 2 m between a locomotive and its tender). A
@@ -1968,6 +2263,57 @@ func spotsWhy(blocked, short, refused, threw, reach) {
 // spot; an id the game doesn't know ends the try at once, as every spot would throw the same. A try that places
 // nothing logs one line: an info line, and another try later, when only cars kept it off; else a warning, and no
 // more tries until the next load.
+// Sets each loco service's repair parts store (an industry's "storage" property: load id -> quantity, the
+// unloaders sharing it) to cfg partsStart pounds (no more than the store's room, tab partsFull), once a station a
+// save, and only where it holds less, or holds just the quarter of its room the game puts in a new store
+// (IndustryUnloader.Initialize: a new game's stores start at partsStart, not the game's 25,000 lb). A store with
+// more is left as it is, and so is a station an earlier version already filled (its KEY_PARTS is there). Parts used
+// later aren't topped up again.
+func fillParts(props) {
+    var want = tab["partsFull"]
+    if !(want is Dictionary) {
+        return null
+    }
+    var start = cfg["partsStart"] * 1.0
+    var filled = []
+    var kept = 0
+    for id in want.keys() {
+        if props["\(KEY_PARTS)\(id)"] != null {
+            continue
+        }
+        var ind = null
+        try {
+            ind = world.getPropertyObject(id)
+        } catch error {
+            log.warning("\(PREFIX) repair parts: no property object for \(id): \(error)")
+            continue
+        }
+        var store = ind["storage"]
+        var next = {}
+        if store is Dictionary {
+            for k in store.keys() {
+                next[k] = store[k]
+            }
+        }
+        var have = next[PARTS_LOAD]
+        var room = want[id] * 1.0
+        var to = start < room ? start : room
+        var num = have is Integer || have is Float
+        var fresh = num && have >= room * 0.25 - 0.5 && have <= room * 0.25 + 0.5
+        if !num || have < to || fresh {
+            next[PARTS_LOAD] = to
+            ind["storage"] = next
+            filled.add(id)
+        } else {
+            kept += 1
+        }
+        props["\(KEY_PARTS)\(id)"] = dayOf(world.gameTime)
+    }
+    if !filled.isEmpty || kept > 0 {
+        log.info("\(PREFIX) repair parts: \(filled.count) loco services' stores set to \(start) lb (\(filled.join(", "))), \(kept) holding more left as they were")
+    }
+}
+
 func firstLocomotive(props, lastTry) {
     var fl = cfg["firstLoco"]
     if !fl["enabled"] || props[KEY_LOCO] != null {
@@ -1978,14 +2324,15 @@ func firstLocomotive(props, lastTry) {
     }
     // A new Company game on this map has no rolling stock; a save with a locomotive already has one.
     for c in world.getCars(null) {
-        if c.isLocomotive {
+        if c.isLocomotive && c.properties[KEY_FOUND] == null {
             props[KEY_LOCO] = "skipped: a locomotive is already here"
             return true
         }
     }
     var spot = tab["engineSpot"]
-    var base = Location(spot["segment"], spot["end"], spot["distance"])
     var reach = consistMetres(fl["cars"])
+    var base = Location(spot["segment"], spot["end"], math.max(spot["distance"], reach + 3.0))
+    var own = spot["segment"].split(".")[0]
     var cars = null
     var at = 0
     var blocked = 0
@@ -1994,6 +2341,10 @@ func firstLocomotive(props, lastTry) {
     var threw = null
     for step in 0..<LOCO_SPOTS {
         var loc = base + (step * 30.0)
+        if loc.segmentId.split(".")[0] != own {
+            short += 1
+            continue
+        }
         if !trackBehind(loc, reach) {
             short += 1
             continue
@@ -2036,11 +2387,31 @@ func firstLocomotive(props, lastTry) {
         return true
     }
     var ids = []
+    var refusedBy = []
     for c in cars {
         c.properties["owned"] = true
         ids.add(c.id)
     }
+    // Recorded before the rest is done to them, so a reload never places it twice.
     props[KEY_LOCO] = ids.join(",")
+    for c in cars {
+        var load = STARTER_LOADS[c.carType]
+        if load != null {
+            try {
+                c.setLoadPercent(load, 1.0)
+            } catch error {
+                refusedBy.add("\(load) on \(c.name) (\(error))")
+            }
+        }
+        try {
+            c.properties["_condition"] = 1.0
+        } catch error {
+            refusedBy.add("the condition of \(c.name) (\(error))")
+        }
+    }
+    if !refusedBy.isEmpty {
+        log.warning("\(PREFIX) the first consist: the game refused \(refusedBy.join(", "))")
+    }
     var note = ""
     if at > 0 {
         note = ", at spot \(at + 1) of \(LOCO_SPOTS)"
@@ -2048,8 +2419,1091 @@ func firstLocomotive(props, lastTry) {
     if refused > 0 {
         note = "\(note) (the game refused \(refused) before it: \(threw))"
     }
-    log.info("\(PREFIX) placed the first locomotive: \(cars[0].name) (\(ids.join(","))), owned\(note)")
+    log.info("\(PREFIX) placed the first locomotive: \(cars[0].name) and \(cars.count - 1) car(s) (\(ids.join(","))), owned, loaded\(note)")
+    harborCoaches(props)
     return true
+}
+
+// The Harbor's coaches (the tables' coach set marked owned), the player's from the start: placed once, in the call
+// that places the first locomotive, so a save that had one gets none; none when firstLoco.coaches is false. As many
+// cars as foundLocos.coachCars (at most what the track holds). Placed as a found set is (the track clear from end to
+// end, the stretch behind the spot), owned, in the set's paint scheme, one handbrake. A try that can't place them
+// records why and isn't made again.
+func harborCoaches(props) {
+    var fl = tab["foundLocos"]
+    if !cfg["firstLoco"]["coaches"] || props[KEY_HB_COACHES] != null || !(fl is Dictionary) || !(fl["coaches"] is Array) {
+        return null
+    }
+    var hb = null
+    for s in fl["coaches"] {
+        if s["owned"] ?? false {
+            hb = coachSet(s, cfg["foundLocos"]["coachCars"])
+        }
+    }
+    if hb == null {
+        return null
+    }
+    var t = fl["tracks"][hb["track"]]
+    var why = null
+    var cars = null
+    if !(t is Dictionary) {
+        why = "no track \(hb["track"])"
+    } else {
+        var raw = t["parts"] ?? [{"segment": t["segment"]}]
+        for r in raw {
+            if why == null && world.track.getSegment(r["segment"]) == null {
+                why = "track \(t["name"]) isn't on this map"
+            }
+        }
+        if why == null {
+            var parts = partsOf(t)
+            var loc = locationOn(parts, hb["u"] + hb["metres"])
+            if !trackBehind(loc, hb["metres"]) || !foundTrackClear(parts, t["length"]) || !stretchClear(loc, hb["metres"]) {
+                why = "a car on \(t["name"])"
+            } else {
+                try {
+                    cars = world.placeTrain(loc, hb["cars"])
+                } catch error {
+                    why = "\(error)"
+                }
+                if why == null && (cars == null || cars.isEmpty) {
+                    why = "no cars placed"
+                }
+            }
+        }
+    }
+    if why != null {
+        props[KEY_HB_COACHES] = "skipped: \(why)"
+        log.warning("\(PREFIX) couldn't place the Harbor's coaches: \(why); not trying again")
+        return null
+    }
+    var ids = []
+    for c in cars {
+        c.properties["owned"] = true
+        ids.add(c.id)
+    }
+    props[KEY_HB_COACHES] = ids.join(",")
+    var refused = []
+    for c in cars {
+        try {
+            c.properties["style"] = {"id": hb["scheme"]}
+        } catch error {
+            refused.add("the paint of \(c.name) (\(error))")
+        }
+    }
+    coachBrakes(cars, refused)
+    if !refused.isEmpty {
+        log.warning("\(PREFIX) the Harbor's coaches: the game refused \(refused.join(", "))")
+    }
+    log.info("\(PREFIX) placed the Harbor's coaches on \(t["name"]): \(ids.join(",")), owned")
+    return null
+}
+
+// A coach set's handbrakes: on its last car (the one at the track's stub end), off on the rest. placeTrain sets
+// them on the first one to three cars it lays (TrainController.ApplyHandbrakesAsNeeded, by weight).
+func coachBrakes(cars, refused) {
+    for i in 0..<cars.count {
+        try {
+            cars[i].properties["handbrake"] = (i == cars.count - 1)
+        } catch error {
+            refused.add("the handbrake of \(cars[i].name) (\(error))")
+        }
+    }
+}
+
+// A found coach's style: the set's paint scheme, with the railroad lettering blanked (plain) while nobody has found
+// it; inline overrides already on the car are kept.
+func coachStyle(old, spot) {
+    var styles = {}
+    if old is Dictionary && old["styles"] is Dictionary {
+        for k in old["styles"].keys() {
+            styles[k] = old["styles"][k]
+        }
+    }
+    for src in [spot["paint"], spot["plain"]] {
+        if src is Dictionary {
+            for k in src.keys() {
+                var d = {}
+                if styles[k] is Dictionary {
+                    for p in styles[k].keys() {
+                        d[p] = styles[k][p]
+                    }
+                }
+                for p in src[k].keys() {
+                    d[p] = src[k][p]
+                }
+                styles[k] = d
+            }
+        }
+    }
+    return {"id": spot["scheme"], "styles": styles}
+}
+
+// ---- delivered cars: the waybill cleared, the car removed at the next pass ----
+
+let CLEAR_EVERY = 60.0   // s (frame time) between looks for delivered refill cars
+
+// Every refill car whose waybill the game has completed gets KEY_DELIVERED (today) and then no waybill, so the
+// player sees a delivered car as done. The game pays a waybill before it marks it completed
+// (IndustryComponent.OnCompleteWaybill: PayWaybill, then Completed and SetWaybill), and looks for arrivals only among
+// cars with an open waybill, so clearing one never pays twice nor stops a payment. The mark goes on first: when the
+// clearing throws, the car keeps its completed waybill and the census takes it by that. Each car is read and
+// written in one frame; scanPerFrame cars a frame. The 06:00 pass removes the marked cars that still have no waybill,
+// with every rule a removal has (not owned, stopped, no locomotive coupled, no locomotive or tender).
+func clearDelivered() {
+    var prefix = cfg["tagPrefix"]
+    var today = dayOf(world.gameTime)
+    var perFrame = cfg["scanPerFrame"]
+    var fresh = []
+    var failed = 0
+    var i = 0
+    sliceStart = realtimeSinceStartup()
+    for c in world.getCars(null) {
+        i += 1
+        if perFrame > 0 && i % perFrame == 0 {
+            nextFrame()
+        }
+        try {
+            var wb = c.waybill
+            if wb != null {
+                // Never the opening balance's car, which a short tagPrefix ("dv") would match: openingBalance
+                // watches its completed waybill for the payment.
+                if wb.completed && wb.tag != null && wb.tag.startsWith(prefix) && wb.tag != MONEY_TAG && !isEngine(c) &&
+                   !kvBool(c.properties["owned"]) {
+                    c.properties[KEY_DELIVERED] = today
+                    c.waybill = null
+                    clearedSincePass += 1
+                }
+            } else if c.properties[KEY_FOUND] != null && c.properties[KEY_FOUND_DAY] == null && foundLead(c) {
+                fresh.add(c)
+            }
+        } catch error {
+            // A car removed while the look waited a frame, or a game that refused the write.
+            failed += 1
+            if failed == 1 {
+                log.info("\(PREFIX) couldn't clear a delivered car's waybill: \(error)")
+            }
+        }
+    }
+    // The same look keeps the list of found locomotives nobody has found yet up to date (one removed, say).
+    foundCache = fresh
+}
+
+// ---- found locomotives and cars: parked around the map, one to a location, nobody's until a player finds one ----
+
+// The fuel, coal and water loads a locomotive or tender may hold: emptied when foundLocos.emptyFuel is set.
+let FUEL_LOADS = ["rr/diesel-fuel", "rr/coal", "rr/water"]
+let SETTLE_SECONDS = 30.0   // s after its placement a found locomotive's speed doesn't count as a player moving it
+
+// ---- what a save places: its own settings, and the plan they give ----
+
+// The save's found settings, kept on the state industry (KEY_FOUND_CFG + include, partsCars, partsPerTown, coachSets,
+// coachCars) the first time found cars are placed, so a later Config.json change neither adds nor takes away any
+// found car on that save. include: the car ids joined by ","; "old" on a save that has found cars from before these
+// were kept (one of the tables' oldIds, or a found coach set, on record): its found cars stay as they are and no
+// found car is added. KEY_FOUND_CFG + "set" (true) marks them decided, so an empty list ("", which the game's store
+// may not keep) never has a later load decide again; a save from before the flag counts as decided while its
+// include is on record. {old, include, partsCars, partsPerTown, coachSets, coachCars}.
+func foundSettings(props) {
+    var k = KEY_FOUND_CFG
+    var fl = tab["foundLocos"]
+    if props["\(k)set"] == null && props["\(k)include"] == null {
+        var old = false
+        for id in fl["oldIds"] ?? [] {
+            if props["\(KEY_FOUND_SPOT)\(id)"] != null {
+                old = true
+            }
+        }
+        for s in fl["coaches"] ?? [] {
+            if !(s["owned"] ?? false) && props["\(KEY_FOUND_SPOT)\(s["id"])"] != null {
+                old = true
+            }
+        }
+        var fc = cfg["foundLocos"]
+        if old {
+            props["\(k)include"] = "old"
+            log.info("\(PREFIX) found cars: this save has found cars from an earlier version; they stay as they are and no more are added")
+        } else {
+            props["\(k)include"] = fc["include"].join(",")
+            props["\(k)partsCars"] = fc["partsCars"]
+            props["\(k)partsPerTown"] = fc["partsPerTown"]
+            props["\(k)coachSets"] = fc["coachSets"]
+            props["\(k)coachCars"] = fc["coachCars"]
+            props["\(k)fuel"] = fc["fuel"]
+        }
+        props["\(k)set"] = true
+    }
+    var inc = props["\(k)include"] ?? ""
+    var out = {"old": inc == "old", "include": [], "partsCars": 0, "partsPerTown": 0, "coachSets": 0, "coachCars": 0,
+               "fuel": false}
+    if inc != "old" {
+        // the museum's fuel cars: only on a save that decided its settings with this key (an earlier save gets none)
+        out["fuel"] = kvBool(props["\(k)fuel"])
+        if inc is String && inc.count > 0 {
+            out["include"] = inc.split(",")
+        }
+        for n in ["partsCars", "partsPerTown", "coachSets", "coachCars"] {
+            var v = props["\(k)\(n)"]
+            if v is Integer || v is Float {
+                out[n] = v
+            }
+        }
+    }
+    return out
+}
+
+func inList(a, x) {
+    for y in a {
+        if y == x {
+            return true
+        }
+    }
+    return false
+}
+
+// The coach set with n cars (at most its track's "most"): coaches, its last car (an observation car where the set
+// has one) at the stub end, as the tables lay it.
+func coachSet(s, n) {
+    var k = math.max(1, math.min(n, s["most"] ?? s["cars"].count)) as Integer
+    var out = {}
+    for key in s.keys() {
+        out[key] = s[key]
+    }
+    var cars = []
+    var m = 0.0
+    var cm = s["carMetres"] ?? {}
+    for i in 0..<k {
+        var c = s["coach"] ?? s["cars"][0]
+        if i == k - 1 {
+            c = s["last"] ?? s["cars"][s["cars"].count - 1]
+        }
+        cars.add(c)
+        m += cm[c] ?? 0.0
+    }
+    out["cars"] = cars
+    if m > 0.0 {
+        out["metres"] = m
+    }
+    return out
+}
+
+func planTake(p, c, s, models) {
+    var seen = (p["seen"][c] ?? 0) + 1
+    p["seen"][c] = seen
+    var id = c
+    if seen > 1 {
+        id = "\(c)#\(seen)"
+    }
+    var m = models[c]
+    p["out"].add({"id": id, "car": c, "name": m["name"], "track": s["track"], "u": s["u"], "metres": m["metres"],
+                  "paint": m["paint"], "tenderPaint": m["tenderPaint"], "plain": m["plain"],
+                  "tenderPlain": m["tenderPlain"]})
+    p["taken"][s["track"]] = true
+    p["town"][s["town"]] = (p["town"][s["town"]] ?? 0) + 1
+}
+
+// The found cars this save places (cached for the load), as tools/tables/build.py found_plan lays them out for the
+// tables' report: each location (tables foundLocos.spots) holds one thing. First each garage's stand-in on its stub
+// when the list has it; then each model the list has, once each, the longest first; then each repeat; each on the
+// free location that fits it (its "fits") in the town with the fewest so far, the tightest location first (rank).
+// Then a parts car on each location left, by partsRank, at most partsPerTown a town and partsCars in all. Then the
+// found coach sets, coachSets of them (in the tables' order) with coachCars cars each, then the museum's fuel pairs when fuel is set. A car id the tables don't
+// know is logged and left out; a locomotive no free location fits too. Ids: the car's id, "<car>#2" for a second
+// of it; "parts-<town>-<n>"; the coach sets' own.
+func foundPlan(props) {
+    if foundPlanCache != null {
+        return foundPlanCache
+    }
+    var fl = tab["foundLocos"]
+    if !(fl is Dictionary) || !(fl["spots"] is Array) || !(fl["models"] is Dictionary) || !(fl["tracks"] is Dictionary) {
+        foundPlanCache = []
+        return foundPlanCache
+    }
+    var fs = foundSettings(props)
+    var models = fl["models"]
+    var spots = fl["spots"]
+    var p = {"taken": {}, "town": {}, "seen": {}, "out": []}
+    var left = {}
+    var order = []
+    var unknown = []
+    for c in fs["include"] {
+        if !models.has(c) {
+            unknown.add(c)
+        } else {
+            if !left.has(c) {
+                left[c] = 0
+                order.add(c)
+            }
+            left[c] = left[c] + 1
+        }
+    }
+    for s in spots {
+        var c = s["standIn"]
+        if c != null && (left[c] ?? 0) > 0 && inList(s["fits"], c) {
+            planTake(p, c, s, models)
+            left[c] = left[c] - 1
+        }
+    }
+    var firsts = []
+    var again = []
+    for c in order {
+        var n = left[c]
+        if n > 0 && !p["seen"].has(c) {
+            firsts.add(c)
+            n -= 1
+        }
+        for i in 0..<n {
+            again.add(c)
+        }
+    }
+    var noRoom = []
+    for group in [firsts, again] {
+        for c in group.sortedBy((x) => models[x]["rank"]) {
+            var best = null
+            var bestKey = 0
+            for s in spots {
+                if !p["taken"].has(s["track"]) && inList(s["fits"], c) {
+                    var key = (p["town"][s["town"]] ?? 0) * 1000 + s["rank"]
+                    if best == null || key < bestKey {
+                        best = s
+                        bestKey = key
+                    }
+                }
+            }
+            if best == null {
+                noRoom.add(c)
+            } else {
+                planTake(p, c, best, models)
+            }
+        }
+    }
+    var pc = fl["parts"]
+    var pt = {}
+    var parts = 0
+    if pc is Dictionary {
+        for s in spots.sortedBy((x) => x["partsRank"]) {
+            var t = pt[s["town"]] ?? 0
+            if parts < fs["partsCars"] && t < fs["partsPerTown"] && !p["taken"].has(s["track"]) && inList(s["fits"], pc["car"]) {
+                pt[s["town"]] = t + 1
+                parts += 1
+                p["taken"][s["track"]] = true
+                p["out"].add({"id": "parts-\(s["town"])-\(t + 1)", "cars": [pc["car"]], "name": pc["name"],
+                              "track": s["track"], "u": s["u"], "metres": pc["metres"], "scheme": pc["scheme"],
+                              "paint": pc["paint"], "plain": pc["plain"], "load": pc["load"], "owned": false})
+            }
+        }
+    }
+    var sets = 0
+    for s in fl["coaches"] ?? [] {
+        if !(s["owned"] ?? false) && sets < fs["coachSets"] {
+            sets += 1
+            p["out"].add(coachSet(s, fs["coachCars"]))
+        }
+    }
+    // the museum's fuel cars (foundLocos.fuel): a pair of coal hoppers and a pair of diesel tank cars, each on its
+    // own museum stall, which no name board takes
+    var fuelSets = 0
+    if fs["fuel"] {
+        for s in fl["fuel"] ?? [] {
+            fuelSets += 1
+            p["out"].add(s)
+        }
+    }
+    if !fs["old"] {
+        log.info("\(PREFIX) found cars this save: \(p["out"].count - parts - sets - fuelSets) locomotive(s), \(parts) parts car(s), \(sets) coach set(s), \(fuelSets) fuel car pair(s), on \(spots.count) locations")
+    }
+    if !unknown.isEmpty {
+        log.warning("\(PREFIX) found locomotives: no base-game locomotive \(unknown.join(", ")) (foundLocos.include); left out")
+    }
+    if !noRoom.isEmpty {
+        log.info("\(PREFIX) found locomotives: no free location fits \(noRoom.join(", ")); left out")
+    }
+    foundPlanCache = p["out"]
+    return foundPlanCache
+}
+
+// Every found spot by id, for a car already placed: the plan's, each model's under its own id (an earlier version's
+// found locomotive), the tables' oldSpots (the DE6 Slug's F7B, "shed") and every coach set.
+func foundById(props) {
+    var out = {}
+    var fl = tab["foundLocos"]
+    if !(fl is Dictionary) {
+        return out
+    }
+    for c in (fl["models"] ?? {}).keys() {
+        var m = fl["models"][c]
+        out[c] = {"id": c, "car": c, "name": m["name"], "paint": m["paint"], "tenderPaint": m["tenderPaint"],
+                  "plain": m["plain"], "tenderPlain": m["tenderPlain"]}
+    }
+    var olds = fl["oldSpots"] ?? {}
+    for id in olds.keys() {
+        var m = olds[id]
+        out[id] = {"id": id, "car": m["car"], "name": m["name"], "paint": m["paint"], "tenderPaint": m["tenderPaint"],
+                   "plain": m["plain"], "tenderPlain": m["tenderPlain"]}
+    }
+    for s in fl["coaches"] ?? [] {
+        out[s["id"]] = s
+    }
+    for s in fl["fuel"] ?? [] {
+        out[s["id"]] = s
+    }
+    for s in foundPlan(props) {
+        out[s["id"]] = s
+    }
+    return out
+}
+
+// The museum's name boards (tables foundLocos.museumSigns, a pose beside each stall): one for each model of the
+// save's list, in class and number order (signRank), posted through Signs.rl's reconcileWith under their own index
+// (KEY_MUSEUM_SIGNS), so a board for a model the list no longer has goes. A save from an earlier version gets one for
+// each model it has on record. More models than stalls: the rest get none, and the log says which.
+func museumSigns(props, on) {
+    var fl = tab["foundLocos"]
+    if !(fl is Dictionary) || !(fl["museumSigns"] is Array) || !(fl["models"] is Dictionary) {
+        return null
+    }
+    var models = fl["models"]
+    var cars = []
+    if on {
+        var fs = foundSettings(props)
+        if fs["old"] {
+            for c in models.keys() {
+                if props["\(KEY_FOUND_SPOT)\(c)"] != null || (c == "rr/ld-f7b" && props["\(KEY_FOUND_SPOT)shed"] != null) {
+                    cars.add(c)
+                }
+            }
+        } else {
+            for c in fs["include"] {
+                if models.has(c) && !inList(cars, c) {
+                    cars.add(c)
+                }
+            }
+        }
+    }
+    cars = cars.sortedBy((x) => models[x]["signRank"])
+    var poses = fl["museumSigns"]
+    var look = fl["museumSign"] ?? {}
+    var boards = {}
+    var none = []
+    for i in 0..<cars.count {
+        var m = models[cars[i]]
+        if i >= poses.count {
+            none.add(m["name"])
+        } else {
+            var q = poses[i]
+            boards["dv:museum-\(q["stall"])"] = {"px": q["px"], "py": q["py"], "pz": q["pz"], "rx": q["rx"], "ry": q["ry"],
+                                                "rz": q["rz"], "style": look["style"] ?? "tsr", "text": m["sign"],
+                                                "color": look["color"] ?? "#F2F2F2", "tooltipTitle": m["name"],
+                                                "tooltipText": "This stall is the museum's place for the found \(m["name"])."}
+        }
+    }
+    if !none.isEmpty {
+        log.info("\(PREFIX) museum signs: \(poses.count) stalls, no sign for \(none.join(", "))")
+    }
+    dvSigns.reconcileWith({"boards": boards, "pack": "\(tab["map"])/museum", "storeId": "signs",
+                           "stateIndustry": tab["stateIndustry"], "indexKey": KEY_MUSEUM_SIGNS})
+    return null
+}
+
+// Whether the car is one the found-car watch follows: a locomotive, or a car of a found set (coaches, parts cars), but
+// no tender: it is found with its locomotive.
+func foundLead(c) {
+    var t = c.carType
+    return c.isLocomotive || !(t is String && t.startsWith("L"))
+}
+
+// One spot a call, each spot not yet on record (KEY_FOUND_SPOT + its id) once a load; true once all are tried.
+// A spot is recorded only when its locomotive is placed (or the game doesn't know the car), so a spot that was
+// busy, or whose track this pack hasn't got, is tried again at the next load, and none is ever placed twice.
+func foundStep(st, props) {
+    if st["foundQueue"] == null {
+        repaintFound(props)
+        try {
+            museumSigns(props, true)
+        } catch error {
+            log.error("\(PREFIX) museum signs: \(error)")
+        }
+        var q = []
+        for s in foundPlan(props) {
+            if props["\(KEY_FOUND_SPOT)\(s["id"])"] == null {
+                q.add(s)
+            }
+        }
+        st["foundQueue"] = q
+        st["foundNext"] = 0
+        st["foundTally"] = {"placed": 0, "busy": 0, "missing": 0, "failed": 0, "sets": 0}
+    }
+    var q = st["foundQueue"]
+    var i = st["foundNext"]
+    if i >= q.count {
+        var t = st["foundTally"]
+        if t["placed"] + t["busy"] + t["failed"] > 0 {
+            log.info("\(PREFIX) found locomotives and cars: placed \(t["placed"] - t["sets"]) locomotive(s) and \(t["sets"]) set(s) of coaches or parts cars, \(t["busy"]) waiting for a clear track (tried again next load), \(t["failed"]) refused by the game, \(foundPlan(props).count - q.count) on record from before")
+        }
+        return true
+    }
+    st["foundNext"] = i + 1
+    var r = placeFound(q[i], props)
+    st["foundTally"][r] = st["foundTally"][r] + 1
+    if r == "placed" && q[i]["cars"] != null {
+        st["foundTally"]["sets"] = st["foundTally"]["sets"] + 1
+    }
+    return false
+}
+
+// "placed", "busy" (a car other than a found locomotive on the track, or in the game's way), "missing" (the track
+// isn't on this map) or "failed" (placeTrain threw; a car the game doesn't know is recorded and never tried again).
+// The track must be clear of every car but found locomotives from end to end, not just where the locomotive goes.
+// What it places: the car, and for a steam locomotive the tender placeTrain adds. The record goes on first, then
+// KEY_FOUND, the locomotive's handbrake with its independent brake released, condition, empty fuel and the paint (its
+// railroad lettering blank), each on its own, so one the game refuses leaves the rest. Brakes: placeTrain parks a lone
+// locomotive on its independent brake (TrainController.ApplyHandbrakesAsNeeded) and the tender on nothing; towed dead,
+// an independent brake keeps that cylinder charged, and the Auto Engineer waits at "Charging brake line" while any
+// car's cylinder is (AutoEngineer.StartMovement), so it goes off and the locomotive's handbrake holds it instead. The
+// Auto Engineer won't start with a handbrake on ("1 handbrake applied") and doesn't release one: the player does, as
+// for any parked car. The tender gets none, as placeTrain's own.
+// No car is marked owned: the game lists only owned cars in the equipment window, and lookForFinds makes them the
+// player's once found.
+func placeFound(spot, props) {
+    var t = tab["foundLocos"]["tracks"][spot["track"]]
+    if !(t is Dictionary) {
+        return "missing"
+    }
+    var raw = t["parts"]
+    if raw == null {
+        raw = [{"segment": t["segment"]}]
+    }
+    for r in raw {
+        if world.track.getSegment(r["segment"]) == null {
+            return "missing"
+        }
+    }
+    var parts = partsOf(t)
+    var metres = spot["metres"]
+    var loc = locationOn(parts, spot["u"] + metres)
+    if !trackBehind(loc, metres) {
+        return "busy"
+    }
+    if !foundTrackClear(parts, t["length"]) || !stretchClear(loc, metres) {
+        return "busy"
+    }
+    var cars = null
+    var failure = null
+    try {
+        cars = world.placeTrain(loc, spot["cars"] ?? [spot["car"]])
+    } catch error {
+        failure = "\(error)"
+    }
+    if failure != null || cars == null || cars.isEmpty {
+        failure = failure ?? "no cars placed"
+        log.info("\(PREFIX) couldn't place the found \(spot["name"]) on \(t["name"]): \(failure)")
+        if failure.contains("not found") {
+            props["\(KEY_FOUND_SPOT)\(spot["id"])"] = "skipped: \(failure)"
+        }
+        return "failed"
+    }
+    // What placeTrain returns, and the rest of their coupled set: the tender it adds behind a steam locomotive
+    // is in that set whether or not the list has it.
+    var all = []
+    var seen = {}
+    for c in cars {
+        if !seen.has(c.id) {
+            seen[c.id] = true
+            all.add(c)
+        }
+    }
+    for c in cars[0].getCoupledCars() {
+        if !seen.has(c.id) {
+            seen[c.id] = true
+            all.add(c)
+        }
+    }
+    var ids = []
+    for c in all {
+        ids.add(c.id)
+    }
+    props["\(KEY_FOUND_SPOT)\(spot["id"])"] = ids.join(",")
+    var refused = []
+    for c in all {
+        dressFound(c, spot, refused)
+        if foundLead(c) {
+            foundCache.add(c)
+            foundPlacedAt[c.id] = world.frameTime
+        }
+    }
+    if spot["cars"] != null {
+        coachBrakes(cars, refused)
+    }
+    if !refused.isEmpty {
+        log.info("\(PREFIX) found \(spot["name"]): the game refused \(refused.join("; "))")
+    }
+    return "placed"
+}
+
+// Whether the track has no car on it but found locomotives nobody has found yet, from end to end:
+// world.carAtLocation every 1.5 m. One a player has found is theirs, and counts like any other car.
+func foundTrackClear(parts, length) {
+    var u = 0.0
+    while u <= length {
+        var c = world.carAtLocation(locationOn(parts, u), CLEAR_RADIUS)
+        if c != null && (c.properties[KEY_FOUND] == null || c.properties[KEY_FOUND_DAY] != null) {
+            return false
+        }
+        u += 1.5
+    }
+    return true
+}
+
+func dressFound(c, spot, refused) {
+    var fc = cfg["foundLocos"]
+    c.properties[KEY_FOUND] = spot["id"]
+    if c.isLocomotive {
+        try {
+            c.properties["handbrake"] = true
+        } catch error {
+            refused.add("the handbrake (\(error))")
+        }
+        try {
+            c.independentBrake = 0.0
+        } catch error {
+            refused.add("releasing the independent brake (\(error))")
+        }
+    }
+    // A car of a found set (coaches, parts cars) stays as the game places it, ready to run: no condition written;
+    // a parts car filled with its load (the set's load) to the car's capacity.
+    if spot["cars"] != null {
+        try {
+            c.properties["style"] = coachStyle(c.properties["style"], spot)
+        } catch error {
+            refused.add("the paint (\(error))")
+        }
+        if spot["load"] != null {
+            try {
+                c.setLoadPercent(spot["load"], 1.0)
+            } catch error {
+                refused.add("\(spot["load"]) (\(error))")
+            }
+        }
+        return null
+    }
+    try {
+        c.properties["_condition"] = (fc["condition"] as Float) ?? 0.0
+    } catch error {
+        refused.add("the condition (\(error))")
+    }
+    if fc["emptyFuel"] {
+        for id in FUEL_LOADS {
+            try {
+                if c.hasLoad(id) {
+                    c.setLoadPercent(id, 0.0)
+                }
+            } catch error {
+                refused.add("emptying \(id) (\(error))")
+            }
+        }
+    }
+    var paint = foundPaint(c, spot)
+    if !paint.isEmpty {
+        try {
+            c.properties["style"] = paintedStyle(c.properties["style"], paint, c.carType, spot["car"])
+        } catch error {
+            refused.add("the paint (\(error))")
+        }
+    }
+}
+
+// The car's inline paint from its spot: the paint (tenderPaint for the tender) with the railroad lettering blanked
+// (plain, tenderPlain: {"Decal.railroadName": {"text": ""}} and the like, from the tables, only on cars that have
+// those decals). The game letters a decal naming the railroad with the player's railroad name and mark, which read as
+// if the car were theirs already; claimFound drops the blank text. {} when the spot has neither.
+func foundPaint(c, spot) {
+    var paint = spot["paint"]
+    var plain = spot["plain"]
+    if !c.isLocomotive {
+        paint = spot["tenderPaint"]
+        plain = spot["tenderPlain"]
+    }
+    var out = {}
+    if paint is Dictionary {
+        for k in paint.keys() {
+            out[k] = paint[k]
+        }
+    }
+    if plain is Dictionary {
+        for k in plain.keys() {
+            var d = {}
+            if out[k] is Dictionary {
+                for p in out[k].keys() {
+                    d[p] = out[k][p]
+                }
+            }
+            for p in plain[k].keys() {
+                d[p] = plain[k][p]
+            }
+            out[k] = d
+        }
+    }
+    return out
+}
+
+// The spot's blank lettering for this car (plain or tenderPlain; a coach set's plain for each of its cars), or null.
+func foundPlain(c, spot) {
+    if c.isLocomotive || spot["cars"] != null {
+        return spot["plain"]
+    }
+    return spot["tenderPlain"]
+}
+
+// The paint scheme each kind of found car gets, whatever placeTrain rolled: the base game's plain ALW schemes
+// (car-styles). A diesel's own liveries carry a paint map ("image") that paints the body by zones, each zone its
+// scheme's color, color1, color2 or color3, so the paint's color1 and color2 show only where the map has those
+// zones (most of an F7, a sixth of a GP9 at best). ALW Diesel has no map: there every diesel's paint script (the F7s'
+// rr/PaintMapRendererGroup, the GP9's and SD7's Instance.rl, the SW1's Main.rl) paints the body plain in
+// Renderer.body's color, which its Customize panel calls Body; color1 and color2 do nothing (the DE6 shed's F7B
+// came out ALW's near-black, window 7). ALW Steam is the only scheme a steam locomotive or tender has.
+let FOUND_SCHEMES = {"LD": "rr/style-alw-diesel", "LS": "rr/style-alw-steam", "LT": "rr/style-alw-steam"}
+
+// The trim a found diesel wears in the paint's color2 (its body color darkened), so it isn't one flat ALW colour:
+// each diesel's own selectors its paint script or renderer groups colour apart from the body (the base game's
+// rr/ld-* styles give them a near-black). Renderer.underframe is the frame, and the GP9's, SD7's and SW1's scripts
+// paint their underbody from it; an F7's side skirts cover most of its frame. A car not listed gets the underframe.
+let FOUND_TRIM = {"rr/ld-f7a": ["Renderer.underframe", "Renderer.sideSkirts"],
+                  "rr/ld-f7b": ["Renderer.underframe", "Renderer.sideSkirts"]}
+
+// The car's style property with the spot's paint over it: the plain scheme of its kind (FOUND_SCHEMES by car type;
+// another kind keeps its own), and the inline overrides ("styles") the car had, the paint's over them. A diesel's
+// Renderer.body color is the paint's color1 where the paint gives none, and its trim (FOUND_TRIM by carId) the
+// paint's color2.
+func paintedStyle(old, paint, carType, carId) {
+    var out = {}
+    var styles = {}
+    if old is Dictionary {
+        if old["id"] is String {
+            out["id"] = old["id"]
+        }
+        if old["styles"] is Dictionary {
+            for k in old["styles"].keys() {
+                styles[k] = old["styles"][k]
+            }
+        }
+    }
+    for k in paint.keys() {
+        styles[k] = paint[k]
+    }
+    var kind = ""
+    if carType is String && carType.count >= 2 {
+        kind = carType.substring(0, 2)
+    }
+    if FOUND_SCHEMES.has(kind) {
+        out["id"] = FOUND_SCHEMES[kind]
+    }
+    var body = styles["Renderer.body"]
+    if kind == "LD" && body is Dictionary && body["color"] == null && body["color1"] != null {
+        var b = {}
+        for k in body.keys() {
+            b[k] = body[k]
+        }
+        b["color"] = body["color1"]
+        styles["Renderer.body"] = b
+    }
+    if kind == "LD" && body is Dictionary && body["color2"] != null {
+        var trim = ["Renderer.underframe"]
+        if carId is String && FOUND_TRIM.has(carId) {
+            trim = FOUND_TRIM[carId]
+        }
+        for sel in trim {
+            styles[sel] = {"color": body["color2"]}
+        }
+    }
+    out["styles"] = styles
+    return out
+}
+
+// Whether a found car's style is short of what paintedStyle gives it: another scheme than FOUND_SCHEMES (placeFound
+// kept the one placeTrain rolled before this release, and the DE6 shed's F7B came out near-black in ALW Diesel with
+// only color1), a diesel with no Renderer.body color or no underframe trim, or lettering plain (the spot's blank
+// lettering, or null) blanks that isn't blank (a save made before the lettering was blanked).
+func stalePaint(style, kind, plain) {
+    if !FOUND_SCHEMES.has(kind) {
+        return false
+    }
+    if !(style is Dictionary) || style["id"] != FOUND_SCHEMES[kind] {
+        return true
+    }
+    var styles = style["styles"]
+    if plain is Dictionary {
+        if !(styles is Dictionary) {
+            return true
+        }
+        for k in plain.keys() {
+            if !(styles[k] is Dictionary) || styles[k]["text"] != "" {
+                return true
+            }
+        }
+    }
+    if kind != "LD" {
+        return false
+    }
+    if !(styles is Dictionary) {
+        return true
+    }
+    var body = styles["Renderer.body"]
+    return !(body is Dictionary) || body["color"] == null || styles["Renderer.underframe"] == null
+}
+
+// Once a load, before placing: a found car nobody has found yet whose paint is stale (stalePaint) gets its spot's
+// paint again, the way dressFound gives it. So a save made before this paint fix shows its found locomotives in their
+// colours too, and their lettering blank. A found locomotive nobody has found yet with its independent brake on (a
+// save from before it was released at placement) gets it released: towed dead, it holds the Auto Engineer at
+// "Charging brake line".
+// One look over the cars; a car the game refuses is counted and left. Says how many when there were any.
+func repaintFound(props) {
+    var spots = foundById(props)
+    var n = 0
+    var released = 0
+    var refused = 0
+    for c in world.getCars(null) {
+        try {
+            var spot = spots[c.properties[KEY_FOUND] ?? ""]
+            if spot != null && c.properties[KEY_FOUND_DAY] == null {
+                var kind = ""
+                if c.carType is String && c.carType.count >= 2 {
+                    kind = c.carType.substring(0, 2)
+                }
+                var style = c.properties["style"]
+                var paint = foundPaint(c, spot)
+                if !paint.isEmpty && stalePaint(style, kind, foundPlain(c, spot)) {
+                    c.properties["style"] = paintedStyle(style, paint, c.carType, spot["car"])
+                    n += 1
+                }
+                if c.isLocomotive && c.independentBrake > 0.001 {
+                    c.independentBrake = 0.0
+                    released += 1
+                }
+            }
+        } catch error {
+            refused += 1
+        }
+    }
+    if n + released + refused > 0 {
+        log.info("\(PREFIX) found locomotives: repainted \(n) car(s) still waiting to be found, released \(released) independent brake(s), \(refused) refused by the game")
+    }
+}
+
+// Each poll: a found locomotive or coach set nobody has found yet becomes the player's when the host's player stands
+// within findMetres of it (world.getPlayerPosition, the character's feet in game coordinates), has it or a car of
+// its set selected or in the car inspector, has coupled any car to it that isn't itself waiting to be found (one of
+// theirs, a found locomotive they restored, any other car), or has moved it (over 0.5 mph). A call that throws is
+// not asked again this load (each throw costs a VM warning). Clients' players aren't seen: in multiplayer only the
+// host's walking finds one by nearness.
+// Whether the car is a found car nobody has found yet: a coupled one of these doesn't find another.
+func waitingToBeFound(x) {
+    return x.properties[KEY_FOUND] != null && x.properties[KEY_FOUND_DAY] == null && !kvBool(x.properties["owned"])
+}
+
+func lookForFinds(props) {
+    var near = cfg["foundLocos"]["findMetres"]
+    var pos = null
+    if near > 0 && !foundOff.has("position") {
+        try {
+            pos = world.getPlayerPosition()
+        } catch error {
+            foundOff["position"] = true
+        }
+    }
+    var picked = {}
+    if !foundOff.has("selected") {
+        try {
+            var s = world.getSelectedCar()
+            if s != null {
+                picked[s.id] = true
+            }
+        } catch error {
+            foundOff["selected"] = true
+        }
+    }
+    if !foundOff.has("inspector") {
+        try {
+            var s = world.getInspectorCar()
+            if s != null {
+                picked[s.id] = true
+            }
+        } catch error {
+            foundOff["inspector"] = true
+        }
+    }
+    var left = []
+    var claims = []
+    for c in foundCache {
+        var why = null
+        var drop = false
+        try {
+            if c.properties[KEY_FOUND_DAY] != null {
+                drop = true
+            } else {
+                for x in c.getCoupledCars() {
+                    if picked.has(x.id) {
+                        why = "selected"
+                    } else if why == null && !waitingToBeFound(x) {
+                        why = "coupled"
+                    }
+                }
+                // A locomotive placed in the last SETTLE_SECONDS may still read some speed as it settles.
+                var settled = world.frameTime - (foundPlacedAt[c.id] ?? -1000.0) > SETTLE_SECONDS
+                if why == null && settled && math.abs(c.speedMph) > 0.5 {
+                    why = "moved"
+                }
+                if why == null && pos != null {
+                    var loc = c.locationFront
+                    if loc != null && loc.position.distance(pos) <= near {
+                        why = "near"
+                    }
+                }
+            }
+        } catch error {
+            // Gone (removed by a player, say): dropped until the next refresh.
+            drop = true
+        }
+        if drop {
+            why = null
+        } else if why == null {
+            left.add(c)
+        } else {
+            claims.add([c, why])
+        }
+    }
+    foundCache = left
+    for cw in claims {
+        claimFound(cw[0], cw[1], props)
+    }
+}
+
+// The blanks tools/tables/build.py's plain_for may set (each name decal's text ""), for a claim whose spot is gone.
+let FOUND_NAME_BLANKS = {"Decal.railroadName": {"text": ""}, "Decal.reportingMark": {"text": ""}}
+
+// The style with the blank lettering dropped (each selector of plain whose text is still ""; a selector left with
+// nothing goes), so the game letters the car with the player's railroad again. null when there is nothing to drop.
+func namedStyle(style, plain) {
+    if !(plain is Dictionary) || !(style is Dictionary) || !(style["styles"] is Dictionary) {
+        return null
+    }
+    var styles = {}
+    var dropped = 0
+    for k in style["styles"].keys() {
+        var v = style["styles"][k]
+        if plain.has(k) && v is Dictionary && v["text"] == "" {
+            var d = {}
+            for p in v.keys() {
+                if p != "text" {
+                    d[p] = v[p]
+                }
+            }
+            dropped += 1
+            if !d.isEmpty {
+                styles[k] = d
+            }
+        } else {
+            styles[k] = v
+        }
+    }
+    if dropped == 0 {
+        return null
+    }
+    var out = {}
+    for k in style.keys() {
+        out[k] = style[k]
+    }
+    out["styles"] = styles
+    return out
+}
+
+// Makes the found locomotive and its tender the player's: "owned" (so the equipment window lists them, and fuel
+// and repairs take them) and KEY_FOUND_DAY. The cars placed with it are found by the ids its spot recorded, so a
+// tender someone uncoupled goes with it.
+func claimFound(c, why, props) {
+    if c.properties[KEY_FOUND_DAY] != null {
+        // a coach of a set claimed in this same look
+        return null
+    }
+    var spot = c.properties[KEY_FOUND]
+    var ids = {}
+    ids[c.id] = true
+    var rec = props["\(KEY_FOUND_SPOT)\(spot)"]
+    if rec is String {
+        for id in rec.split(",") {
+            ids[id] = true
+        }
+    }
+    var today = dayOf(world.gameTime)
+    var spotRow = null
+    if spot is String {
+        spotRow = foundById(props)[spot]
+    }
+    // a set of cars (coaches, parts cars): its spot has cars (an old save's set whose spot is gone: by its id)
+    var parts = spot is String && spot.startsWith("parts-")
+    var fuel = spot is String && spot.startsWith("fuel-")
+    var coach = (spotRow != null && spotRow["cars"] != null) || parts || fuel || (spot is String && spot.startsWith("coaches-"))
+    var what = coach ? (parts ? "parts car" : (fuel ? "fuel car" : "coach")) : "locomotive"
+    for x in world.getCars(null) {
+        if ids.has(x.id) && x.properties[KEY_FOUND_DAY] == null {
+            x.properties["owned"] = true
+            x.properties[KEY_FOUND_DAY] = today
+            // a spot gone from the tables (a later build moved it): drop the blanks of every name decal anyway
+            var plain = FOUND_NAME_BLANKS
+            if spotRow != null {
+                plain = foundPlain(x, spotRow)
+            }
+            try {
+                var named = namedStyle(x.properties["style"], plain)
+                if named != null {
+                    x.properties["style"] = named
+                }
+            } catch error {
+                log.info("\(PREFIX) found \(what) \(x.name): couldn't letter it with the railroad's name: \(error)")
+            }
+        }
+    }
+    var how = {"near": "walked up to it", "selected": "selected it", "coupled": "coupled to it", "moved": "moved it"}
+    if coach {
+        log.info("\(PREFIX) found \(what)s: \(spot) (\(c.name)), the player \(how[why]); they're theirs now")
+        // the cars its spot recorded: a coach set's count was the save's coachCars; a parts car is one (a pair in
+        // a save from an earlier version)
+        var n = ids.keys().count
+        var name = parts ? "boxcars of repair parts" : (fuel ? "fuel cars" : "passenger cars")
+        if spotRow != null && spotRow["name"] != null {
+            name = spotRow["name"]
+        }
+        var said = "Found \(n) \(name). They're yours now, in the equipment list."
+        if n == 1 {
+            if parts {
+                name = "boxcar of repair parts"
+            }
+            said = "Found a \(name). It's yours now, in the equipment list."
+        }
+        if !foundOff.has("say") {
+            try {
+                world.say(said)
+            } catch error {
+                foundOff["say"] = true
+            }
+        }
+        return null
+    }
+    log.info("\(PREFIX) found locomotive: \(c.name) (\(spot)), the player \(how[why]); it's theirs now")
+    var state = ""
+    if cfg["foundLocos"]["emptyFuel"] {
+        state = " No fuel."
+    }
+    if cfg["foundLocos"]["condition"] < 1.0 {
+        state = "\(state) Needs repair."
+    }
+    if !foundOff.has("say") {
+        try {
+            world.say("Found a \(c.name). It's yours now, in the equipment list.\(state)")
+        } catch error {
+            foundOff["say"] = true
+        }
+    }
 }
 
 // ---- the opening balance, once, in a new Company game ----

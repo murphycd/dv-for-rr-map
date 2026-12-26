@@ -10,8 +10,11 @@ dv-cargo.json   Derail Valley's 106 CargoType_v2 assets (resources.assets): id, 
                 Parsed with tools/extract/dvassets.py, as tools/extract/stations.py parses the stations: each
                 asset's fields read in their stored order (dv_cargo).
 rr-defs.json    Railroader 0.6.3's car definitions (StreamingAssets/AssetPacks/*/Definitions.json, kind Car, no
-                locomotives or tenders) and loads (AssetPacksCore/loads and AssetPacks/loads*/Definitions.json, kind
-                Load): type, length, empty weight, load slots; units, density, car type filter.
+                locomotives or tenders; a passenger car's or boxcar's style classes too) and loads (AssetPacksCore/loads and AssetPacks/loads*/Definitions.json, kind
+                Load): type, length, empty weight, load slots; units, density, car type filter. Also the locomotives
+                and tenders (locos): type, length, base price, default tender, the style classes of their renderer
+                groups and decals, fuel slots; for the found locomotives (tools/tables/build.py). And the paint
+                schemes (kind CarStyle): the car types each is offered to and its selectors, for the found coaches.
 Nothing is written into either game's folder; neither game is started. DV_DATA and RR_DATA override the paths.
 """
 import glob, json, os, struct, sys
@@ -71,7 +74,7 @@ def dv_cargo():
 
 
 def rr_defs():
-    cars, loads = {}, {}
+    cars, loads, styles = {}, {}, {}
     rr = glob.escape(RR)   # the folder's own name may hold [ ] * ?
     for f in sorted(glob.glob(rr + "/AssetPacks/*/Definitions.json")):
         with open(f, encoding="utf-8-sig") as fh:
@@ -84,6 +87,20 @@ def rr_defs():
                     "weightEmptyLb": d.get("weightEmpty"),
                     "slots": [{"max": s.get("maximumCapacity"), "units": s.get("loadUnits"),
                                "required": s.get("requiredLoadIdentifier") or ""} for s in d.get("loadSlots", [])]}
+                if d.get("carType", "")[:1] in ("P", "X"):
+                    cars[o["identifier"]].update(style_classes(d))
+            if d.get("kind") == "CarStyle":
+                styles[o["identifier"]] = {"name": d.get("name"), "carTypeFilter": d.get("carTypeFilter"),
+                                           "reportingMark": d.get("reportingMark"),
+                                           "selectors": sorted((d.get("styles") or {}).keys())}
+    locos = {}
+    for f in sorted(glob.glob(rr + "/AssetPacks/*/Definitions.json")):
+        with open(f, encoding="utf-8-sig") as fh:
+            objs = json.load(fh).get("objects", [])
+        for o in objs:
+            d = o["definition"]
+            if d.get("kind") in LOCO_KINDS or (d.get("kind") == "Car" and d.get("carType") == "LT"):
+                locos[o["identifier"]] = loco_entry(o["metadata"]["name"], d)
     for f in [RR + "/AssetPacksCore/loads/Definitions.json"] + sorted(glob.glob(rr + "/AssetPacks/loads*/Definitions.json")):
         with open(f, encoding="utf-8-sig") as fh:
             objs = json.load(fh).get("objects", [])
@@ -93,8 +110,55 @@ def rr_defs():
                 loads[o["identifier"]] = {"name": o["metadata"]["name"], "units": d.get("units"),
                                           "density": d.get("density"), "carTypeFilter": d.get("carTypeFilter")}
     return {"about": "Railroader 0.6.3's car and load definitions, read from StreamingAssets by tools/tables/extract.py "
-                     "(cars without locomotives and tenders; length is the body in m, a cut adds 1.0 m a car).",
-            "cars": dict(sorted(cars.items())), "loads": dict(sorted(loads.items()))}
+                     "(cars without locomotives and tenders; length is the body in m, a cut adds 1.0 m a car). locos: "
+                     "the locomotives and tenders, for the found locomotives (tools/tables/build.py): type, length, "
+                     "base price, the tender placeTrain adds (the lowest priority, or tenderIdentifier) and the style "
+                     "classes of each renderer group and decal (space-separated), which a paint override must match, and "
+                     "nameDecals: the classes of the decals that letter the railroad's name or reporting mark (a "
+                     "decal naming no class takes railroadName or reportingMark, as the game does). A passenger car "
+                     "(type P...) or boxcar (X...) has the same style classes, for the found coaches and parts cars. styles: the paint schemes "
+                     "(kind CarStyle): name, the car types they are offered to, reporting mark, their selectors.",
+            "cars": dict(sorted(cars.items())), "loads": dict(sorted(loads.items())), "locos": dict(sorted(locos.items())),
+            "styles": dict(sorted(styles.items()))}
+
+
+LOCO_KINDS = ("DieselLocomotive", "SteamLocomotive", "ArticulatedSteamLocomotive")
+
+
+def _classes(text):
+    """A style class list as the game splits it (CarStyle.SplitClasses: commas and white space)."""
+    return [c for c in str(text or "").replace(",", " ").split() if c]
+
+
+# A decal's class when it names none (DecalComponent.DefaultStyleClass), for the lettering that names the railroad.
+NAME_CONTENT = {"RailroadName": "railroadName", "ReportingMark": "reportingMark"}
+
+
+def style_classes(d):
+    """The style classes of a car's renderer groups and decals, and of the decals that letter its railroad's name or
+    reporting mark (nameDecals)."""
+    comps = d.get("components") or {}
+    renderer, decal, names = set(), set(), set()
+    for c in (comps.values() if isinstance(comps, dict) else comps):
+        if isinstance(c, dict) and c.get("kind") == "Decal" and c.get("content") in NAME_CONTENT:
+            names.add(" ".join(_classes(c.get("styleClass"))) or NAME_CONTENT[c["content"]])
+        if isinstance(c, dict) and "styleClass" in c:
+            if c.get("kind") == "RendererGroup":
+                renderer.add(" ".join(_classes(c["styleClass"])))
+            elif c.get("kind") == "Decal":
+                decal.add(" ".join(_classes(c["styleClass"])))
+    return {"rendererGroups": sorted(renderer), "decals": sorted(decal), "nameDecals": sorted(names)}
+
+
+def loco_entry(name, d):
+    tender = d.get("tenderIdentifier") or None
+    drawbar = 1.0
+    if isinstance(d.get("tenders"), dict) and d["tenders"]:
+        tender, t = min(d["tenders"].items(), key=lambda kv: (kv[1].get("priority", 0), kv[0]))
+        drawbar = t.get("drawbarDistance", 1.0)
+    return {"name": name, "type": d.get("carType"), "length": d.get("length"), "basePrice": d.get("basePrice"),
+            "tender": tender, "drawbar": drawbar, **style_classes(d),
+            "fuel": [s.get("requiredLoadIdentifier") for s in d.get("loadSlots", []) if s.get("requiredLoadIdentifier")]}
 
 
 def main():
@@ -111,9 +175,11 @@ def main():
     with open(os.path.join(DATA, "rr-defs.json"), "w", encoding="utf-8") as fh:
         json.dump(r, fh, indent=1)
     if os.environ.get("DVRR_QUIET") == "1":   # build.py, without --verbose
-        print("  %d DV cargo types, %d Railroader cars, %d loads" % (len(c["cargo"]), len(r["cars"]), len(r["loads"])))
+        print("  %d DV cargo types, %d Railroader cars, %d loads, %d locomotives and tenders"
+              % (len(c["cargo"]), len(r["cars"]), len(r["loads"]), len(r["locos"])))
     else:
-        print("dv cargo %d, rr cars %d, rr loads %d" % (len(c["cargo"]), len(r["cars"]), len(r["loads"])))
+        print("dv cargo %d, rr cars %d, rr loads %d, rr locos %d" % (len(c["cargo"]), len(r["cars"]), len(r["loads"]),
+                                                                     len(r["locos"])))
 
 
 if __name__ == "__main__":

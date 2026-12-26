@@ -5,8 +5,9 @@
 // text in mph, color); "pack" ("dv/<name>") is the pack's marker; "storeId" is "signs"; "stateIndustry" and
 // "indexKey" name where the keys last posted are kept, so a board dropped from the data is removed.
 // Two more kinds of key, posted the same way (tools/dvpack/signs.py makes them):
-//   <board key>~p1, ~p2, ...: bare posts under a board beside a trestle, carrying its post down to the ground: the
-//     same tsr prefab with no text, dark, turned over and edge on;
+//   <board key>~a1: a bracket under a board beside a trestle: the same tsr prefab with no text, dark, laid flat
+//     across the track under the board's foot, its far end in under the deck. (Pack 1.1.0 and older wrote ~p1, ~p2,
+//     ...: bare posts carrying the post down to the ground. The index below removes those once.)
 //   <board key>~r: a copy of a tunnel board outside the portal its trains come in by, so a lower limit is read in
 //     daylight.
 // A key is only ever a name here: nothing below reads its form.

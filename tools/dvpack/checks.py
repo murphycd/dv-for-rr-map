@@ -8,14 +8,22 @@ railGround  rail every 25 m along every segment outside flagged bridges and tunn
 yardGrade   each DV freight track: its grade end to end and its steepest 20 m; the steepest is reported, not judged
 signs       the boards as written (Scripts/Signs.json) against DV's speed posts, each post's place on DV's track
             found here from signs.json and DV's own track (not signs.py's): every post beside selected track has
-            its board, beside the same DV track; at the post's point on it within 0.05 m; on the post's side; signs.CAR_CLEAR
-            (signs.TRESTLE_LAT on a bridge column) to 3 m from the centre; facing its readers square within
-            0.5 deg, upright; at most signs.DROP_MAX below the rail. Outside tunnels its post, or the bare posts
-            under it, reaches the ground (the terrain when gen.py hands its probes, else DV's ground and the bed),
-            and its face is above it (the terrain's height known at each). A board signs.py moved (slid off a
-            bridge, nudged out of a track's way) is measured where it stands, no further from DV's point than
-            it moved. Repeaters: the same text, facing the same way, near the board. Nothing written (board,
-            bare post, repeater) within signs.CAR_CLEAR m of a track whose cars reach its height.
+            its board, beside the same DV track; at the post's point on it within 0.05 m; on the post's side
+            (a sideSwap board on the other one, only where another track runs beside it on the post's side, see
+            signs.beside); signs.CAR_CLEAR (signs.TRESTLE_LAT beside a trestle) to 3 m from the centre; facing its
+            readers square within 0.5 deg, upright; at most signs.DROP_MAX below the rail (one left beside a bare
+            span: signs.BARE_LIFT over it, its post's foot level with the ties' tops). Outside tunnels its
+            post reaches the ground (the terrain when gen.py hands its probes, else DV's ground and the bed), or
+            stands on its bracket: a bare post lying flat under its foot, its foot end just past the board's post,
+            its top end within signs.TIE_HALF of the track's centre, clear of the ground under it, of the trestle's
+            bents, girts and braces (signs.trestle_near), never beside a bare span (signs.bare_spans: no trestle
+            drawn), where a board that found no ground nor slid may stand over the gorge (bareSpan); and its face is above the
+            ground. No board has another
+            track beside it (signs.beside) unless signs.py says it found no spot (besideLeft). A board signs.py
+            moved (slid off a bridge, nudged out of a track's way, moved off a track beside it or for its bracket)
+            is measured where it stands, no further from DV's point than it moved. Repeaters: the same text,
+            facing the same way, near the board. Nothing written (board, bracket, repeater) within
+            signs.CAR_CLEAR m of a track whose cars reach its height.
             Turnouts: every DV switch's posts within 60 m are on its own leg or stem as in DV; at each switch's
             L/R post no leg's first segment is posted above the post's value for it, the stem at the points
             not above the approach, and not cut to the slower leg where DV's stem post is near (turnout_check)
@@ -30,6 +38,17 @@ diamonds    Map.json's isDiamond nodes built as the game builds them at load, in
             (tools/track/convert.py, diamond_build: crossing pairs found, then the four rail meeting points within
             0.02 m and each leg's tie zone, a later diamond on what an earlier one left): every isDiamond node
             paired and every pair builds
+switchStands  every switch's stand where the game stands it (its normal leg, flipSwitchStand as written) outside
+            every other track's car envelope (stand_spots); a stand fouled on both sides is counted, not failed
+dvProps     Railroader's buildings at DV's buildings (tools/dvpack/dvprops.py, ids dv-bldg-*), from Map.json alone:
+            each a known prop; its whole mask dvprops.MASK_CLEAR m and its grown foundation dvprops.FOUND_CLEAR m from
+            every selected track's centre line (so off every loco service, switch stand, found car and passenger
+            span), dvprops.SPAN_CLEAR m from bridges and tunnels, every speed board and every other object the pack placed but props; its mask scenery.PROP_GAP m
+            from every other prop's; its height within scenery.FLAT m of the ground terrain.py writes (dv_ground)
+            under its mask and dvprops.EDGE_PAST m past it (so its blend can't break terrainSteps); no prop with more than dvprops.CAP props or dvprops.RCAP of their renderers
+            within dvprops.CAP_R m (the frame budget); counts by prop
+foundSpots  each found location (Scripts/Tables.json foundLocos spots) more than FOUND_CLEAR m from every loco-service
+            object the pack placed (dv-water*, dv-service*), which tools/tables/build.py can't see
 """
 import collections, json, math, os
 
@@ -412,9 +431,54 @@ def _on_pack(S, segs, tid, d):
 
 
 def board_probes(boards):
-    """[(key, game x, game z)] of each board not on a bare post or a repeater: where sign_check wants the terrain's
-    height (gen.py hands terrain.build these with the rail probes and puts {key: height} in ctx["boardGround"])."""
-    return [(k, b["px"], b["pz"]) for k, b in sorted(boards.items()) if "~" not in k]
+    """[(key, game x, game z)] where sign_check wants the terrain's height: each board (not a repeater) and points
+    along each bracket (<bracket key>#<n>, _arm_points). gen.py hands terrain.build these with the rail probes and
+    puts {key: height} in ctx["boardGround"]."""
+    out = []
+    for k, b in sorted(boards.items()):
+        if "~" not in k:
+            out.append((k, b["px"], b["pz"]))
+        elif "~a" in k:
+            out += [("%s#%d" % (k, n), float(p[0]), float(p[2])) for n, p in enumerate(_arm_points(b))]
+    return out
+
+
+def _arm(b):
+    """A bracket's bare post as written: (pivot (x, y, z), unit vector along it from foot to top), from its pose as
+    the game turns it (Unity's Euler: z, then x, then y)."""
+    x, y, z = (math.radians(b[k]) for k in ("rx", "ry", "rz"))
+    v = np.array([-math.sin(z), math.cos(z), 0.0])
+    v = np.array([v[0], v[1] * math.cos(x) - v[2] * math.sin(x), v[1] * math.sin(x) + v[2] * math.cos(x)])
+    v = np.array([v[0] * math.cos(y) + v[2] * math.sin(y), v[1], -v[0] * math.sin(y) + v[2] * math.cos(y)])
+    return np.array([b["px"], b["py"], b["pz"]], float), v
+
+
+def _arm_points(b, step=0.5):
+    """Points (x, y, z) along a bracket's axis, foot end to top, about step m apart."""
+    import signs   # noqa: E402
+    P, v = _arm(b)
+    u = np.linspace(-signs.POST_DOWN, signs.POST_UP, int(round(signs.ARM_LEN / step)) + 1)
+    return P[None, :] + u[:, None] * v[None, :]
+
+
+def _beside(T, p, y, rd, side, lat, skip):
+    """(segment, offset) of another track the board lat m from the track point p (x, z) at rail height y, reading
+    direction rd, side (+1 right) stands between its own track and (as signs.beside defines it), or None."""
+    import signs   # noqa: E402
+    out = side * np.array([rd[1], -rd[0]])
+    c = T.near(p[0], p[1], lat + signs.BESIDE_GAP)
+    if not len(c):
+        return None
+    v = np.stack([T.X[c] - p[0], T.Z[c] - p[1]], 1)
+    along, off = v @ np.array(rd), v @ out
+    m = (np.abs(along) <= signs.BESIDE_ALONG) & (off > signs.OTHER_MIN) & (off <= lat + signs.BESIDE_GAP) & \
+        (np.abs(T.TX[c] * rd[0] + T.TZ[c] * rd[1]) >= math.cos(math.radians(signs.BESIDE_TURN))) & \
+        (np.abs(T.Y[c] - y) <= signs.BESIDE_DY)
+    m &= ~np.isin(T.SI[c], list(skip))
+    if not m.any():
+        return None
+    i = int(np.argmin(np.where(m, off, np.inf)))
+    return T.segs[int(T.SI[c[i]])], round(float(off[i]), 2)
 
 
 def sign_check(ctx, files):
@@ -450,6 +514,18 @@ def sign_check(ctx, files):
     gnd = ctx.get("boardGround")
     dvg = None
     placed = {}
+    T = signs.Track(S, N, segs)
+    if any("~a" in k for k in data):    # the bare spans' trestles aren't drawn, so their timbers can't meet an arm
+        import dvterrain   # noqa: E402
+        T.bare = {T.idx[sid] for sid in signs.bare_spans(S, N, segs, dvterrain.Ground())}
+    swaps = []
+
+    def dv_ground(x, z):
+        nonlocal dvg
+        if dvg is None:
+            import dvterrain   # noqa: E402
+            dvg = dvterrain.Ground()
+        return float(dvg(np.array([x]), np.array([z]))[0])
     for r in rows:
         key = r["key"]
         b = data.get(key)
@@ -487,9 +563,11 @@ def sign_check(ctx, files):
             return common.geom.bez(P, t_), (v[0] / h, v[1] / h, v[2] / h), float(tab[1][-1])
         p, v, L = at(sid, x)
         rd = (rs * sg * v[0], rs * sg * v[2])          # the reading direction at DV's point
-        # a board moved along its track (off a bridge: slid; out of another track's way: nudged) is measured
-        # where it stands, read the same way, no further from DV's point than it was moved
-        moved = r.get("slid") or r.get("nudged") or 0.0
+        pd, rdd = p, rd
+        # a board moved along its track (off a bridge: slid; out of another track's way: nudged; off a track
+        # beside it; for its bracket) is measured where it stands, read the same way, no further from DV's point
+        # than it was moved
+        moved = sum(r.get(k_) or 0.0 for k_ in ("slid", "nudged", "besideMoved", "armShift"))
         if moved:
             if r["segment"] not in S or moved > max(signs.SLIDE_MAX, signs.NUDGE_MAX):
                 bad["movedTooFar"].append(key)
@@ -510,14 +588,31 @@ def sign_check(ctx, files):
         err["along"].append(abs(along)); err["lat"].append(abs(lat)); err["yaw"].append(yaw); err["drop"].append(drop)
         if abs(along) > SIGN_ALONG:
             bad["along"].append(key)
-        if (1 if lat >= 0 else -1) != side:
+        wside = 1 if lat >= 0 else -1
+        skip = signs.lr_legs(T, (p[0], p[2]), b["text"])
+        if r.get("sideSwap"):
+            # the other side from DV's post: only where another track runs beside it on the post's side
+            swaps.append(key)
+            if wside != -side:
+                bad["side"].append(key)
+            if _beside(T, (pd[0], pd[2]), pd[1], rdd, side, abs(lat), signs.lr_legs(T, (pd[0], pd[2]), b["text"])) is None:
+                bad["sideSwapUnjustified"].append(key)
+        elif wside != side:
             bad["side"].append(key)
-        lo = signs.TRESTLE_LAT if r.get("column") else signs.CAR_CLEAR
+        if not r["bore"] and not r.get("besideLeft"):
+            got = _beside(T, (p[0], p[2]), p[1], rd, wside, abs(lat), skip)
+            if got is not None:
+                bad["beside"].append("%s %s %.2f" % (key, got[0], got[1]))
+        lo = signs.TRESTLE_LAT if r.get("trestleLat") else signs.CAR_CLEAR
         if not lo - 0.005 <= abs(lat) <= SIGN_LAT_MAX:
             bad["offset"].append(key)
         if yaw > SIGN_YAW or abs(b["rx"]) > 1e-6 or abs(b["rz"]) > 1e-6:
             bad["facing"].append(key)
-        if not -0.001 <= drop <= signs.DROP_MAX + 0.001:
+        if r.get("lift"):
+            # beside a bare span, left hanging: over the rail by BARE_LIFT, its post's foot level with the ties' tops
+            if not (r.get("bareSpan") and not r.get("slid")) or abs(drop + signs.BARE_LIFT) > 0.001:
+                bad["height"].append(key)
+        elif not -0.001 <= drop <= signs.DROP_MAX + 0.001:
             bad["height"].append(key)
         # standing: the post's foot (or its column's) in the ground and the face over it
         if r["bore"]:
@@ -528,45 +623,61 @@ def sign_check(ctx, files):
                 bad["groundUnknown"].append(key)
                 continue
         else:
-            if dvg is None:
-                import dvterrain   # noqa: E402
-                dvg = dvterrain.Ground()
-            g = float(dvg(np.array([b["px"] - OFF[0]]), np.array([b["pz"] - OFF[2]]))[0])
+            g = dv_ground(b["px"] - OFF[0], b["pz"] - OFF[2])
             if near_bed(sid) or bed_end(sid, x, L):
                 g = max(g, float(p[1]) - (common.DEPTH_YARD if S[sid].get("flags", 0) & common.FLAG_YARD else common.DEPTH_LINE))
         foot = b["py"] - signs.POST_DOWN
-        posts = sorted((data[k] for k in data if k.startswith(key + "~p")), key=lambda c: -c["py"])
-        if posts:
-            top = foot
-            for c in posts:
-                if (c["px"], c["pz"]) != (b["px"], b["pz"]) or abs(c["rz"] - 180.0) > 1e-6 or c["text"] or \
-                        c["py"] + signs.POST_DOWN < top - 1e-3:
-                    bad["column"].append(key)
+        arm = data.get(key + "~a1")
+        if arm is not None:
+            # the bracket: lying flat, its foot end just past the board's post, the board's foot resting in it, its
+            # top end under the ties, clear of the ground and of the trestle's timbers
+            P, va = _arm(arm)
+            F = np.array([b["px"], foot, b["pz"]])
+            E = P - signs.POST_DOWN * va
+            u = float((F - E) @ va)
+            off = F - (E + u * va)
+            if abs(va[1]) > 1e-3 or abs(arm["rz"]) > 1e-6 or arm["text"] or not 0.0 <= u <= 0.5 or \
+                    math.hypot(off[0], off[2]) > 0.02 or not 0.0 <= off[1] <= 2 * signs.ARM_HALF:
+                bad["bracketFoot"].append(key)
+            top = P + signs.POST_UP * va
+            if abs((top[0] - OFF[0] - p[0]) * rd[1] - (top[2] - OFF[2] - p[2]) * rd[0]) > signs.TIE_HALF + 1e-3:
+                bad["bracketInner"].append(key)
+            for n, a_ in enumerate(_arm_points(arm)):
+                ga = gnd.get("%s~a1#%d" % (key, n)) if gnd is not None else dv_ground(a_[0] - OFF[0], a_[2] - OFF[2])
+                if ga is None or not math.isfinite(ga) or a_[1] - signs.ARM_HALF < ga:
+                    bad["bracketBuried"].append(key)
                     break
-                top = c["py"] - signs.POST_UP
-            foot = top
-            if posts[-1]["py"] - signs.FACE_LO > g + 1e-3:
-                bad["columnFaceShows"].append(key)
-        if foot > g + 0.05:
-            bad["hangs"].append(key)
+            pts = _arm_points(arm, signs.ARM_STEP) - np.array(OFF, float)[None, :]
+            bents, beams = signs.trestle_near(T, (pts[0, 0], pts[0, 2]), float(pts[0, 1]))
+            hit = any(((np.abs((pts[:, [0, 2]] - c) @ tb) < signs.BENT_POST_HALF + signs.ARM_HALF) &
+                       (np.abs((pts[:, [0, 2]] - c) @ np.array([tb[1], -tb[0]])) <= signs.BENT_HALF)).any() for c, tb in bents)
+            if hit or any((signs.seg_dist(pts, e0, e1) < signs.GIRT_HALF + signs.ARM_HALF).any() for e0, e1 in beams):
+                bad["bracketTimber"].append(key)
+            if T.idx.get(r["segment"]) in T.bare:
+                bad["bracketBareSpan"].append(key)   # no trestle drawn there to hide its inner end
+        elif foot > g + 0.05 and not (r.get("bareSpan") and not r.get("slid")):
+            bad["hangs"].append(key)     # beside a bare span a board with nowhere to slide hangs: no arm there
         if b["py"] + signs.FACE_LO < g:
             bad["buried"].append(key)
-    # nothing written stands in a car's way: every board, bare post and repeater CAR_CLEAR or more from every
+    # nothing written stands in a car's way: every board, bracket and repeater CAR_CLEAR or more from every
     # track's centre whose cars (signs.CAR_LOW under the rail to signs.CAR_HIGH over it) reach its height
-    T = signs.Track(S, N, segs)
-    near = []
+    if any("~p" in k for k in data):
+        bad["barePosts"] = sorted(k for k in data if "~p" in k)
     for key, b in sorted(data.items()):
-        x_, z_ = b["px"] - OFF[0], b["pz"] - OFF[2]
-        lo, hi = (b["py"] - signs.POST_UP, b["py"] + signs.POST_DOWN) if abs(b["rz"] - 180.0) < 1e-6 else \
-            (b["py"] - signs.POST_DOWN, b["py"] + signs.POST_UP)
-        c = T.near(x_, z_, signs.REACH)
-        if not len(c):
-            continue
-        dd = np.hypot(T.X[c] - x_, T.Z[c] - z_)
-        m = (T.Y[c] - signs.CAR_LOW < hi) & (T.Y[c] + signs.CAR_HIGH > lo)
-        if m.any() and float(dd[m].min()) < signs.CAR_CLEAR - 0.005:
-            near.append(float(dd[m].min()))
-            bad["inCarEnvelope"].append("%s %.2f m from %s" % (key, float(dd[m].min()), T.segs[int(T.SI[c[m][int(np.argmin(dd[m]))]])]))
+        if "~a" in key:
+            spans = [(a_[0], a_[2], a_[1] - signs.ARM_HALF, a_[1] + signs.ARM_HALF) for a_ in _arm_points(b, 0.25)]
+        else:
+            spans = [(b["px"], b["pz"], b["py"] - signs.POST_DOWN, b["py"] + signs.POST_UP)]
+        for gx, gz, lo, hi in spans:
+            x_, z_ = gx - OFF[0], gz - OFF[2]
+            c = T.near(x_, z_, signs.REACH)
+            if not len(c):
+                continue
+            dd = np.hypot(T.X[c] - x_, T.Z[c] - z_)
+            m = (T.Y[c] - signs.CAR_LOW < hi) & (T.Y[c] + signs.CAR_HIGH > lo)
+            if m.any() and float(dd[m].min()) < signs.CAR_CLEAR - 0.005:
+                bad["inCarEnvelope"].append("%s %.2f m from %s" % (key, float(dd[m].min()), T.segs[int(T.SI[c[m][int(np.argmin(dd[m]))]])]))
+                break
     # every DV post near selected track has a board
     for k, (tid, d, rs, side) in truth.items():
         if k not in placed and by_track.get(tid) and _on_pack(S, by_track[tid], tid, d) is not None:
@@ -576,7 +687,9 @@ def sign_check(ctx, files):
     stat = lambda a, f: round(float(f(a)), 3) if a else None
     return {"pass": not fails, "boards": sum(1 for r in rows if not r.get("repeat")),
             "repeaters": sum(1 for r in rows if r.get("repeat")),
-            "barePosts": sum(1 for k in data if "~p" in k), "columns": sum(1 for r in rows if r.get("column")),
+            "brackets": sum(1 for k in data if "~a" in k), "bracketsMoved": sum(1 for r in rows if r.get("armShift")),
+            "sideSwaps": len(swaps), "besideMoved": sum(1 for r in rows if r.get("besideMoved")),
+            "besideLeft": sorted(r["key"] for r in rows if r.get("besideLeft")),
             "failing": fails, "failCounts": {k: len(v) for k, v in bad.items() if v},
             "alongMax": stat(err["along"], max), "latMedian": stat(err["lat"], np.median),
             "latMax": stat(err["lat"], max), "yawMax": stat(err["yaw"], max), "dropMax": stat(err["drop"], max),
@@ -738,9 +851,288 @@ def diamond_check(m):
             "shortestRest": round(min(max(0.0, lg["L"] - lg["zone"]) for r in built for lg in r["legs"]), 2) if built else None}
 
 
+# Switch stands. The game stands each switch's stand on its normal leg STAND_ALONG m from the points, turned to face
+# along that leg away from the points, or back toward them when the node's flipSwitchStand is set. The stand prefab
+# (SwitchStand_Prefab, read from the game's assets) puts the lever STAND_OUT m to the left of that facing, on two
+# headblock ties, so the default stand is left of the leg seen from the points and a flipped one is right of it, at
+# the same spot along. Its body is about 0.4 m across and 0.6 m along; STAND_R takes it as a circle.
+STAND_ALONG = 0.4     # m along the normal leg from the points
+STAND_OUT = 2.5       # m from the leg's centre to the stand's lever
+STAND_R = 0.35        # m: the stand's body
+STAND_TOP = 1.4       # m over the tie tops: the stand's target
+STAND_MARGIN = 0.3    # m: gen.py flips a stand this near an envelope when the other side clears it by this
+STAND_BOARD = 1.0     # m from a stand's centre to a speed board's pivot (its 0.6 m face, the stand's body, a gap)
+STAND_OWN = 10.0      # m along the switch's own routes from its points: its own track, which never fouls it
+RAIL_HEIGHT = 0.177   # m: the stand stands this far under the rail, on the ties
+
+
+def stand_spots(N, S, segs=None, T=None, boards=()):
+    """Every switch among segs (default all of S) whose three segments are all in segs, with both stand spots and
+    how far each is clear of every other track's car envelope: {node: {"default": (x, y, z), "flipped": ...,
+    "clearDefault": m, "clearFlipped": m, "nearDefault": segment, "nearFlipped": segment}}. Clear is the distance
+    from the stand's centre to another track's centre less signs.CAR_HALF + signs.SWING / R (that track's overhang
+    on a curve of radius R) + STAND_R, for track whose cars (signs.CAR_LOW under its rail to CAR_HIGH over) reach
+    the stand's height; negative where the car would hit the stand (that also covers standing on its ties, 1.3 m
+    out). A switch's own track within STAND_OWN m of its points along its routes doesn't count. Positions in S and
+    N's frame. T: a signs.Track over the same segments, to reuse. boards: (x, z) of the speed boards (and their bare
+    posts); "boardDefault" and "boardFlipped" give the nearest one's distance, None past 10 m."""
+    import signs as signmod   # noqa: E402  tools/dvpack/signs.py: the car envelope and the track sampler
+    segs = sorted(S) if segs is None else sorted(segs)
+    sel = set(segs)
+    T = T or signmod.Track(S, N, segs)
+    at = collections.defaultdict(list)
+    for sid in segs:
+        at[S[sid]["a"]].append(sid)
+        at[S[sid]["b"]].append(sid)
+    try:
+        import routes as _routes   # noqa: E402  tools/track/routes.py: the game's switch decode
+    except ImportError:
+        _routes = None
+    reach = signmod.REACH + STAND_OUT
+    bgrid = collections.defaultdict(list)
+    for x, z in boards:
+        bgrid[(int(x // 10.0), int(z // 10.0))].append((x, z))
+    out = {}
+    for nid in sorted(at):
+        ss = sorted(at[nid])
+        if len(ss) != 3 or N[nid].get("isDiamond") or any(S[s]["a"] == S[s]["b"] for s in ss):
+            continue
+        if _routes is not None:
+            _, leg, _ = _routes.decode(N, S, nid, ss)
+        else:   # the two legs leave the points on one heading: either one stands the stand within about 1 cm
+            leg = ss[1]
+        # own track: metres from the points along the switch's routes, per segment (entered at end, metres there)
+        own, todo = {}, [(0.0, nid, s) for s in ss]
+        while todo:
+            d, n, s = todo.pop()
+            if s not in sel or (s in own and own[s][1] <= d):
+                continue
+            end = "a" if S[s]["a"] == n else "b"
+            own[s] = (end, d)
+            L = T.curve(s)[2]
+            if d + L < STAND_OWN:
+                far = S[s]["b"] if end == "a" else S[s]["a"]
+                todo += [(d + L, far, o) for o in at[far] if o != s]
+        L = T.curve(leg)[2]
+        from_a = S[leg]["a"] == nid
+        p, t = T.pose(leg, STAND_ALONG if from_a else L - STAND_ALONG)
+        fx, fz = (t[0], t[1]) if from_a else (-t[0], -t[1])     # away from the points
+        left = (-fz, fx)
+        base = float(p[1]) - RAIL_HEIGHT
+        row = {}
+        for name, sgn in (("Default", 1.0), ("Flipped", -1.0)):
+            q = (float(p[0]) + sgn * STAND_OUT * left[0], float(p[2]) + sgn * STAND_OUT * left[1])
+            c = T.near(q[0], q[1], reach)
+            best, near = float("inf"), None
+            if len(c):
+                d = np.hypot(T.X[c] - q[0], T.Z[c] - q[1])
+                m = (T.Y[c] - signmod.CAR_LOW < base + STAND_TOP) & (T.Y[c] + signmod.CAR_HIGH > base) & (d <= reach)
+                for k in c[m][np.argsort(d[m], kind="stable")]:
+                    sid = segs[int(T.SI[k])]
+                    if sid in own:
+                        end, d0 = own[sid]
+                        x = float(T.D[k])
+                        if d0 + (x if end == "a" else T.curve(sid)[2] - x) < STAND_OWN:
+                            continue
+                    dk = math.hypot(T.X[k] - q[0], T.Z[k] - q[1])
+                    if dk - signmod.CAR_HALF - STAND_R >= best:
+                        break    # sorted by distance: nothing further can be nearer, even straight
+                    r = T.radius(sid, float(T.D[k]))
+                    clear = dk - signmod.CAR_HALF - signmod.SWING / r - STAND_R
+                    if clear < best:
+                        best, near = clear, sid
+            bs = [b for i in (-1, 0, 1) for j in (-1, 0, 1)
+                  for b in bgrid.get((int(q[0] // 10.0) + i, int(q[1] // 10.0) + j), ())]
+            bd = min((math.hypot(x - q[0], z - q[1]) for x, z in bs), default=99.0)
+            row["board" + name] = round(bd, 3) if bd <= 10.0 else None
+            row["clear" + name] = round(best, 3) if near else None
+            row["near" + name] = near
+            row[name.lower()] = (round(q[0], 3), round(base, 3), round(q[1], 3))
+        out[nid] = row
+    return out
+
+
+def _stand_ok(r, side, margin):
+    """Whether a stand's spot (side Default or Flipped) is clear of every track's envelope by margin and of every
+    board by STAND_BOARD."""
+    c, bd = r["clear" + side], r.get("board" + side)
+    return (c is None or c >= margin) and (bd is None or bd >= STAND_BOARD)
+
+
+def stand_flips(rows):
+    """The switches gen.py flips: the default stand within STAND_MARGIN m of another track's envelope (or inside it)
+    or within STAND_BOARD of a board, and the flipped one clear of both by as much."""
+    return sorted(n for n, r in rows.items()
+                  if not _stand_ok(r, "Default", STAND_MARGIN) and _stand_ok(r, "Flipped", STAND_MARGIN))
+
+
+def stand_check(m, boards=(), T=None):
+    """Every switch's stand as written (flipSwitchStand) outside every other track's car envelope and STAND_BOARD
+    or more from every board (stand_spots). Fails on a stand that isn't where its other side would be; a switch
+    fouled on both sides is counted and listed."""
+    N, S = m["graph"]["nodes"], m["graph"]["segments"]
+    rows = stand_spots(N, S, T=T, boards=boards)
+    fouled, both = [], []
+    for n, r in rows.items():
+        side, other = ("Flipped", "Default") if N[n].get("flipSwitchStand") else ("Default", "Flipped")
+        if _stand_ok(r, side, 0.0):
+            continue
+        row = {"node": n, "flipped": side == "Flipped", "clear": r["clear" + side], "track": r["near" + side],
+               "board": r["board" + side], "stand": r[side.lower()], "otherSide": r["clear" + other]}
+        (fouled if _stand_ok(r, other, 0.0) else both).append(row)
+    side = lambda n: "Flipped" if N[n].get("flipSwitchStand") else "Default"
+    tight = [r["clear" + side(n)] for n, r in rows.items() if r["clear" + side(n)] is not None]
+    near = [r["board" + side(n)] for n, r in rows.items() if r["board" + side(n)] is not None]
+    key = lambda r: (r["clear"] if r["clear"] is not None else 99.0, r["node"])
+    return {"pass": not fouled, "switches": len(rows), "flipped": sum(1 for n in rows if N[n].get("flipSwitchStand")),
+            "fouled": len(fouled), "fouledBothSides": len(both), "leastClear": min(tight) if tight else None,
+            "nearestBoard": min(near) if near else None,
+            "fouledList": sorted(fouled, key=key)[:15], "bothSides": sorted(both, key=key)[:15]}
+
+
+FOUND_CLEAR = 40.0   # m: tools/tables/build.py FOUND_CLEAR, Main.rl's findMetres 30 and a margin
+
+
+def found_check(m, files):
+    """Each found location (a found locomotive's or parts car's) more than FOUND_CLEAR m from every loco-service object
+    the pack placed: the longest thing that fits it at every eighth of its length, on its segments' chords (node to
+    node; yard tracks are near straight)."""
+    if "Scripts/Tables.json" not in files:
+        return {"pass": True, "skipped": "no Scripts/Tables.json"}
+    fl = json.loads(files["Scripts/Tables.json"].decode("utf-8")).get("foundLocos") or {}
+    N, S = m["graph"]["nodes"], m["graph"]["segments"]
+    facs = [(k, o["position"]) for k, o in sorted(m["objects"].items()) if k.startswith(("dv-water", "dv-service"))]
+
+    def at(tr, u):
+        acc = 0.0
+        for p in tr["parts"]:
+            n = p["to"] - p["from"]
+            if u <= acc + n or p is tr["parts"][-1]:
+                seg = S[p["segment"]]
+                a = N[seg[p["farEnd"]]]["position"]
+                b = N[seg["b" if p["farEnd"] == "a" else "a"]]["position"]
+                f = (p["from"] + u - acc) / max(math.dist(a, b), 1e-6)
+                return (a[0] + (b[0] - a[0]) * f, a[2] + (b[2] - a[2]) * f)
+            acc += n
+    near, least = [], None
+    found = fl.get("spots", [])
+    for s in found:
+        tr = fl["tracks"][s["track"]]
+        pts = [at(tr, s["u"] + s["metres"] * i / 8.0) for i in range(9)]
+        d, k = min(((math.hypot(p[0] - q[0], p[2] - q[1]), k) for k, p in facs for q in pts), default=(1e9, None))
+        least = d if least is None else min(least, d)
+        if d <= FOUND_CLEAR:
+            near.append({"spot": s["id"], "track": tr["name"], "object": k, "metres": round(d, 1)})
+    return {"pass": not near, "spots": len(found), "facilities": len(facs),
+            "leastMetres": None if least is None else round(least, 1), "near": near}
+
+
+def coach_check(ctx, files):
+    """Each found coach set's and museum fuel pair's track (tables foundLocos.coaches, fuel) is no industry's span: no
+    freight, interchange, museum, loco service or passenger track the pack wrote."""
+    if "Scripts/Tables.json" not in files:
+        return {"pass": True, "skipped": "no Scripts/Tables.json"}
+    fl = json.loads(files["Scripts/Tables.json"].decode("utf-8")).get("foundLocos") or {}
+    taken = {}
+    for name, chain in sorted(ctx["spanChains"].items()):
+        for sid in chain:
+            taken.setdefault(sid, name)
+    on = []
+    for c in fl.get("coaches", []) + fl.get("fuel", []):
+        tr = fl["tracks"][c["track"]]
+        hit = sorted({taken[p["segment"]] for p in tr["parts"] if p["segment"] in taken})
+        if hit:
+            on.append({"set": c["id"], "track": tr["name"], "spans": hit})
+    return {"pass": not on, "sets": len(fl.get("coaches", [])), "fuelSets": len(fl.get("fuel", [])), "onSpans": on}
+
+
+def dvprops_check(ctx, files, tol=0.05):
+    import scenery, dvprops
+    m = ctx["m"]
+    objs = m["objects"]
+    mine = sorted(k for k, o in objs.items() if k.startswith("dv-bldg-"))
+    if not mine:
+        return {"pass": True, "props": 0}
+    import dvterrain
+    gnd = dvterrain.Ground()
+    T = scenery._Tracks(ctx["S"], ctx["N"], sorted(ctx["inc"]))
+    BT = dvprops.span_tracks(ctx["S"], ctx["N"], ctx["inc"])
+    ox, oz = common.OFFSET[0], common.OFFSET[2]
+
+    def masks(o, grow=None):
+        ident = o["identifier"]
+        _, radius, falloff = scenery.PROPS[ident]
+        return scenery._rects(ident, o["position"][0] - ox, o["position"][2] - oz, o["rotation"][1],
+                              radius + falloff if grow is None else grow)
+    boards = [(b["px"] - ox, b["pz"] - oz) for b in
+              json.loads(files["Scripts/Signs.json"].decode("utf-8"))["boards"].values()] if "Scripts/Signs.json" in files else []
+    others = [(k, o["position"][0] - ox, o["position"][2] - oz) for k, o in sorted(objs.items())
+              if o.get("kind") not in ("Prop", "Scenery") and "position" in o]
+    props = [(k, o) for k, o in sorted(objs.items()) if o.get("kind") in ("Prop", "Scenery") and o["identifier"] in scenery.PROPS]
+    worst_pad = (0.0, "")
+    bad, least = [], {"track": 1e9, "foundation": 1e9, "span": 1e9, "board": 1e9, "object": 1e9, "prop": 1e9}
+    for k in mine:
+        o = objs[k]
+        if o["identifier"] not in scenery.PROPS:
+            bad.append({"prop": k, "why": "unknown identifier %s" % o["identifier"]})
+            continue
+        rs = masks(o)
+        cx, cz = rs[0][0], rs[0][1]
+        near = T.near(cx, cz, 200.0)
+        d = min((scenery.rect_distance(T.p[near, 0], T.p[near, 1], r).min() for r in rs), default=1e9) if len(near) else 1e9
+        _, radius, _ = scenery.PROPS[o["identifier"]]
+        df = min((scenery.rect_distance(T.p[near, 0], T.p[near, 1], r).min() for r in masks(o, radius + dvprops.GROW)),
+                 default=1e9) if len(near) else 1e9
+        db = min((scenery.rect_distance(x, z, r) for x, z in boards for r in rs if abs(x - cx) < 200 and abs(z - cz) < 200), default=1e9)
+        do = min(((scenery.rect_distance(x, z, r), kk) for kk, x, z in others for r in rs
+                  if abs(x - cx) < 200 and abs(z - cz) < 200), default=(1e9, None))
+        dp = min(((scenery.rect_distance(*scenery._grid(q, 1.0), r).min(), kk) for kk, oo in props if kk != k
+                  for q in masks(oo) for r in rs if math.hypot(q[0] - cx, q[1] - cz) < 200), default=(1e9, None))
+        # the pad against the ground terrain.py writes round it, out past the mask's edge: within scenery.FLAT, so
+        # its blend can't step anywhere near terrain.STEP_LIMIT
+        far = masks(o, radius + scenery.PROPS[o["identifier"]][2] + dvprops.EDGE_PAST)
+        wg = dvprops.written_ground(gnd, cx, cz, max(max(r[2], r[3]) for r in far) + 30.0)
+        off = max(float(np.abs(wg(*scenery._grid(r, 1.0)) - o["position"][1]).max()) for r in far)
+        worst_pad = max(worst_pad, (round(off, 2), k))
+        if off > scenery.FLAT + tol:
+            bad.append({"prop": k, "why": "pad %.2f m off the written ground round it" % off})
+        bn = BT.near(cx, cz, 300.0) if BT is not None else []
+        dbt = min(scenery.rect_distance(BT.p[bn, 0], BT.p[bn, 1], r).min() for r in rs) if len(bn) else 1e9
+        if dbt < dvprops.SPAN_CLEAR - tol:
+            bad.append({"prop": k, "why": "mask %.2f m from a bridge or tunnel" % dbt})
+        for what, v in (("track", d), ("foundation", df), ("span", dbt), ("board", db), ("object", do[0]), ("prop", dp[0])):
+            least[what] = min(least[what], float(v))
+        if d < dvprops.MASK_CLEAR - tol:
+            bad.append({"prop": k, "why": "mask %.2f m from track" % d})
+        if df < dvprops.FOUND_CLEAR - tol:
+            bad.append({"prop": k, "why": "foundation %.2f m from track" % df})
+        if db < dvprops.MASK_CLEAR - tol:
+            bad.append({"prop": k, "why": "mask %.2f m from a speed board" % db})
+        if do[0] < dvprops.MASK_CLEAR - tol:
+            bad.append({"prop": k, "why": "mask %.2f m from %s" % (do[0], do[1])})
+        if dp[0] < scenery.PROP_GAP - tol:
+            bad.append({"prop": k, "why": "mask %.2f m from %s" % (dp[0], dp[1])})
+    allp = [o for _, o in sorted(objs.items()) if o.get("kind") in ("Prop", "Scenery")]
+    P = np.array([[o["position"][0], o["position"][2]] for o in allp])
+    W = np.array([dvprops.renderers(o["identifier"]) for o in allp])
+    inn = [np.hypot(P[:, 0] - q[0], P[:, 1] - q[1]) <= dvprops.CAP_R for q in P]
+    busiest = max(int(i.sum()) for i in inn)
+    rbusiest = max(int(W[i].sum()) for i in inn)
+    if busiest > dvprops.CAP:
+        bad.append({"why": "%d props within %.0f m of one, over %d" % (busiest, dvprops.CAP_R, dvprops.CAP)})
+    if rbusiest > dvprops.RCAP:
+        bad.append({"why": "%d renderers within %.0f m of one, over %d" % (rbusiest, dvprops.CAP_R, dvprops.RCAP)})
+    return {"pass": not bad, "props": len(mine), "allProps": len(P), "busiest": busiest, "busiestRenderers": rbusiest,
+            "padOffMax": list(worst_pad),
+            "least": {k: round(v, 2) for k, v in least.items()},
+            "byProp": dict(sorted(collections.Counter(objs[k]["identifier"] for k in mine).items())), "bad": bad[:20]}
+
+
 def run(ctx, files):
-    return {"files": files_check(files), "graph": graph_check(ctx["m"]),
+    return {"files": files_check(files), "dvProps": dvprops_check(ctx, files), "graph": graph_check(ctx["m"]), "foundSpots": found_check(ctx["m"], files),
+            "foundCoaches": coach_check(ctx, files),
             "diamonds": diamond_check(ctx["m"]),
             "trackGeometry": track_geometry(ctx), "spans": span_check(ctx), "railGround": rail_ground(ctx),
             "terrainSteps": ctx["terrainSteps"],
-            "yardGrade": yard_grade(ctx), "signs": sign_check(ctx, files)}
+            "yardGrade": yard_grade(ctx), "signs": sign_check(ctx, files), "switchStands": stand_check(
+                ctx["m"], [(b["px"], b["pz"]) for b in json.loads(files["Scripts/Signs.json"].decode("utf-8"))["boards"].values()])}

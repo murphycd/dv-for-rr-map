@@ -43,7 +43,8 @@ right by the next run before anything else, and an old copy left without the mar
 one-line error hides its traceback; DVRR_DEBUG=1 shows it.
 
 The pipeline, one step after another (each a script under tools/, run with this Python):
-  1. extract   tools/extract/stations.py, tracks.py: DV's yards, jobs rules, sign posts, track, switches, turntables
+  1. extract   tools/extract/stations.py, tracks.py, buildings.py: DV's yards, jobs rules, sign posts, track, switches,
+               turntables, where its buildings stand
   2. graph     tools/track/convert.py: DV's Beziers refitted to Railroader segments (within 0.25 m sideways and
                0.05 m in height, in bores 1 m and 0.1 m), speed limits
   3. terrain   tools/terrain/dvterrain.py build: DV's 1,024 terrain tiles cached as one height array
@@ -939,12 +940,14 @@ def main(argv=None):
         env["DVRR_QUIET"] = "1"       # a line or two a step; the figures are in build-report.json
     if dv_off:
         env["DVRR_DV_FORCED"] = "1"   # --force past DV's version: the extractors warn where they'd stop
-    times, total = {}, 8 if a.install else 7
+    times, total = {}, 9 if a.install else 8
     T = lambda *p: os.path.join(TOOLS, *p)
     say("")
     step("extract yards and signs", "Reading Derail Valley's yards and signs", [T("extract", "stations.py")], env,
          times, total)
     step("extract track", "Reading Derail Valley's track", [T("extract", "tracks.py")], env, times, total)
+    step("extract buildings", "Reading where Derail Valley's buildings stand", [T("extract", "buildings.py")], env,
+         times, total)
     step("graph", "Refitting the track for Railroader", [T("track", "convert.py")], env, times, total)
     step("terrain cache", "Reading Derail Valley's terrain", [T("terrain", "dvterrain.py"), "build"], env, times, total)
     step("tables: game definitions", "Reading both games' cars and loads", [T("tables", "extract.py")], env, times,

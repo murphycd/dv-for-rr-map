@@ -39,7 +39,9 @@ that is the lower end from 'a' and the upper from 'b' (when upper lies further f
 first and last segment not shared with its neighbour in the span. Anything else loads with "had an endpoint pointing
 out of the span".
 """
-import argparse, collections, hashlib, json, math, os, subprocess, sys, time
+import argparse, collections, hashlib, heapq, json, math, os, re, subprocess, sys, time
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -53,7 +55,7 @@ import mapjson  # noqa: E402  tools/pack/mapjson.py
 import priority  # noqa: E402  tools/track/priority.py
 
 DEFAULT_YARDS = ["MF", "IMW"]
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CREDITS = "Layout from Derail Valley by Altfuture."   # the map's and terrain's credits, the terrain's attribution
 PARTS_LOAD = "rr/repair-parts"
 ORIGIN = {"latitude": 46.0, "longitude": 8.0}   # never fetched: Fetch Terrain must not be used on this pack
@@ -62,13 +64,50 @@ STATE_INDUSTRY = INTERCHANGE
 SIGN_INDEX_KEY = "dv.signs.keys"
 STUB_IN, STUB_END = 40.0, 15.0   # m: the slice's interchange span starts this far past the exit, ends this short of the end
 HARBOR_INSET = 5.0               # m: the Harbor's interchange span stands this far in from its track's ends
-# The museum: a second interchange, where bought equipment is delivered. The game's Equipment window lists enabled
-# interchanges by name and defaults to the first, so "City South Museum" comes before "Harbor Interchange". Its id
-# is outside the "I." family on purpose: Signs.rl mapVerdict takes any other "I." industry for a foreign map's.
-MUSEUM = "M.CSM"
+# The museum: its roundhouse stalls are no interchange (round 8, the user's call: bought equipment comes to the
+# Harbor only, the map's one interchange), and no loco service or passenger stop takes them.
 MUSEUM_NAME = "City South Museum"
-MUSEUM_TRACKS = ["SY_CS_M-%02d-P" % k for k in range(18, 25)]   # the roundhouse stalls under DV's museum garage
+MUSEUM_TRACKS = ["SY_CS_M-%02d-P" % k for k in range(2, 26)]   # DV's museum roundhouse stalls but the last (the
+                                                                # table's other 10 stops have no track, in DV too)
 MUSEUM_INSET = HARBOR_INSET
+# The museum's repair stall: M-26, the first stall on the right coming off the lead (NH_Road_30, stop 14) onto the
+# table; stops 13 and 12 have no track, M-26 is stop 11. It is the museum's shop (service.py), not a delivery stall.
+MUSEUM_REPAIR = "SY_CS_M-26-P"
+MUSEUM_SHOP = ("E.CSM", "City South Museum Shop")
+# Every loco service's repair track may overhaul (reset a car's repair cap), as 5 of the 6 engine services on the base
+# game's map do (nc-bryson: all but McClain's), so a worn loco needn't go far to be put right.
+# What the Harbor interchange sells, as the base game's interchanges do (InterchangedIndustryLoader): a player's
+# empty car sent there to "Buy" comes back loaded a day later, charged at the game's price.
+SUPPLIERS = [("coal", "rr/coal", "Fuel", "Harbor Fuel Co."), ("diesel", "rr/diesel-fuel", "Fuel", "Harbor Fuel Co."),
+             ("parts", PARTS_LOAD, "RepairSupplies", "Harbor Locomotive Works")]
+# The water-column builtin (Railroader's "Water Column Builtin" prefab, read from the game's assets): its origin
+# stands over the track it serves (the spout's loader), the column COLUMN_OUT m behind it on a concrete pad about
+# 2.3 m square. Anchored with angle 90 it stands left of the track seen along the anchor's facing, 270 right.
+COLUMN_OUT = 3.0      # m from the served track's centre to the column
+COLUMN_CLEAR = 2.9    # m from the column to every track's centre: the pad (corners 1.62 m out) off every track's ties
+COLUMN_NEAR = 8.0     # m from a DV pitstop: track there is searched for a spot
+WATER_ALONG = 20.0    # m in from the interchange track's outer end: where the column goes without pitstops
+# Passenger service: DV's passenger tracks are named -LP (loading passengers) and -SP (storage passengers), at six
+# towns (CS, CW, FF, GF, HB, MF); no DV freight job uses them (research/dv/export yards.json lists none). Each town's
+# -LP tracks that nothing else takes become one passenger stop (ops.stations, the base game's StationDTO), its spans
+# PAX_INSET m in from each track's ends; -SP tracks stay plain track, where coaches can be parked. The line follows
+# DV's main line round the map (every pair's track distance, none of them through a third town's way): MF - CW - CS
+# - HB - GF - FF, one line, the main. FF - MF would close DV's ring, but the game takes no ring: a second line must
+# be a branch that starts or ends at one main station and shares no other (OpsDataChecks.CheckLines, branch-join),
+# so a train runs FF back to MF the long way round, or with no passengers between. With PAX_LINES_ON False the stops
+# are written with no line at all (the game then gives them no destinations: on-no-line). Populations (the most waiting at once, and each
+# town's share of riders) are in the base game's range: nc-bryson gives its biggest towns (Sylva, Bryson, Andrews)
+# 50, Dillsboro 40, Whittier 30, the rest 5 to 25. Here the two cities by role, City South and the Harbor, get 50,
+# City West 40, and the factory towns by their platform track: MF 30, FF 25, GF 20. With no contracts on this map
+# AdditionalPopulation (OpsController.RebuildPopulations) stays 0, so these alone set each town's size.
+PAX_TRACK = re.compile(r"^SY_([A-Z]+)_[A-Z]+-\d+-(LP|SP)$")     # service.PAX_TRACK, with the yard
+PAX_INSET = 10.0
+PAX_MIN = 40.0        # m: a shorter run is no stop
+PAX_POP = {"CS": 50, "HB": 50, "CW": 40, "MF": 30, "FF": 25, "GF": 20}
+PAX_LINES = [("main", "Main Line", ["MF", "CW", "CS", "HB", "GF", "FF"])]
+PAX_LINES_ON = True   # False: the stops with no lines (and so no riders)
+PAX_ROUTE_ITER = 5000  # the game's route search cap for a line's legs (OpsDataChecks.CheckTrackConnectivity)
+PAX_MPS = 15.0        # m/s for the timetable's traverse times between stops (about 34 mph, start to stop)
 KIND_NAMES = {"storage": "Storage", "outbound": "Outbound", "inbound": "Inbound", "loading": "Loading"}
 TAGS = ["ff8800ff", "66cc33ff", "cc44ccff", "33ccccff", "ffcc00ff", "9966ffff"]
 OUT = common.REPORTS
@@ -176,6 +215,38 @@ def midpoint(S, N, segs):
     return common.to_game(common.geom.bez(common.curve(N, s), 0.5))
 
 
+def column_spot(T, segs, targets):
+    """The water column's anchor on one of segs (a signs.Track's segments), at whole metres along from the 'a' end and
+    on either side, whose column stands COLUMN_CLEAR m or more from every track's centre at its height, nearest any
+    of targets (x, z); None when no spot is clear. Its pose is the anchored one, as the game places it: the track's
+    point (offset 0) and the track's facing turned by the angle."""
+    best = None
+    for sid in sorted(segs):
+        L = T.curve(sid)[2]
+        for k in range(int(L) + 1):
+            p, t = T.pose(sid, float(k))
+            for angle, sgn in ((90.0, 1.0), (270.0, -1.0)):
+                c = (float(p[0]) - sgn * COLUMN_OUT * t[1], float(p[2]) + sgn * COLUMN_OUT * t[0])
+                score = round(min(math.hypot(c[0] - x, c[1] - z) for x, z in targets), 6)
+                if best is not None and score >= best[0]:
+                    continue
+                near = T.near(c[0], c[1], COLUMN_CLEAR)
+                d = np.hypot(T.X[near] - c[0], T.Z[near] - c[1])
+                d = d[np.abs(T.Y[near] - float(p[1])) < signmod.CAR_HIGH]
+                clear = float(d.min()) if len(d) else float("inf")
+                if clear >= COLUMN_CLEAR:
+                    best = (score, sid, k, angle, p, clear)
+    if best is None:
+        return None
+    score, sid, k, angle, p, clear = best
+    P, tab, _ = T.curve(sid)
+    fwd = common.geom.bez_d(P, common.geom.t_at(P, float(k), tab))
+    pitch, yaw, _ = common.geom.rotation_of(fwd)
+    return {"location": "%s|a|%d" % (sid, k), "angle": angle, "position": [round(float(v), 4) for v in p],
+            "rotation": [round(pitch, 4), round((yaw + angle) % 360.0, 4), 0.0],
+            "fromTarget": score, "clear": round(min(clear, 99.0), 2)}
+
+
 def harbor_track(S, data, inc):
     """The Harbor's interchange track in a whole-map build: HB's longest yard track that is not a freight track, an
     engine track (-P) or an unnamed connection (--), with all its segments in the pack."""
@@ -199,10 +270,9 @@ def harbor_track(S, data, inc):
 
 
 def museum_spans(S, inc, pits):
-    """The museum's spans, one per stall of MUSEUM_TRACKS, or [] when the pack lacks any of them. Each stall is a
-    dead end off the roundhouse turntable; its span runs from MUSEUM_INSET m off the buffer to MUSEUM_INSET m off
-    the pit, with the lower end at the buffer. The game lays a delivery into an empty span from its lower
-    end inward, so equipment stands at the back of the stall.
+    """The museum's stalls, one per track of MUSEUM_TRACKS, or [] when the pack lacks any of them. Each stall is a
+    dead end off the roundhouse turntable; its stretch runs from MUSEUM_INSET m off the buffer to MUSEUM_INSET m off
+    the pit, the lower end at the buffer (from when they were delivery spans).
     Returns [(track, chain, lower, upper as (segment, end, metres), metres)]."""
     deg = collections.Counter(S[s][e] for s in inc for e in "ab")
     by = collections.defaultdict(list)
@@ -290,6 +360,7 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
         if s.get("flags"):
             o["flags"] = int(s["flags"])
         gs[sid] = o
+    T = signmod.Track(gs, gn, sorted(gs))     # the pack's track in game coordinates, for the column and the stands
     gt = {}
     for k in tts:
         t = G.T[k]
@@ -360,44 +431,53 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     stub_len = round(L - (STUB_IN + STUB_END if stub["mode"] == "stub" else 2 * HARBOR_INSET), 1)
     hb = areas.setdefault("A.HB", {"name": iname, "radius": 600.0, "tagColor": "3399ffff", "position": ipos,
                                    "industries": {}})
-    hb["industries"][INTERCHANGE] = {
-        "name": iname, "position": ipos, "usesContract": False, "trackSpans": ispans,
-        "components": {"interchange": {"kind": "Interchange", "name": iname, "carTypeFilter": "*",
-                                       "trackSpans": sorted(ispans, key=lambda x: (len(x), x))}}}
+    ikeys = sorted(ispans, key=lambda x: (len(x), x))
+    icomps = {"interchange": {"kind": "Interchange", "name": iname, "carTypeFilter": "*", "trackSpans": ikeys}}
+    for cid, load, ledger, sname in SUPPLIERS:
+        icomps["buy-" + cid] = {"kind": "InterchangedIndustryLoader", "loadId": load, "ledgerCategory": ledger,
+                                "name": sname, "trackSpans": ikeys}
+    hb["industries"][INTERCHANGE] = {"name": iname, "position": ipos, "usesContract": False, "trackSpans": ispans,
+                                     "components": dict(sorted(icomps.items()))}
     inter.update({"id": INTERCHANGE, "spans": list(ispans.values()), "metres": stub_len, "segments": isegs})
-    # ---- the museum interchange: one span per stall, when the pack has them all
+    # ---- the museum's stalls: no interchange (the user's call, round 8: only the Harbor takes deliveries), but no
+    # loco service or passenger stop takes them either, as when bought equipment was delivered there
     museum = None
     stalls = museum_spans(S, inc, {n for t in tts for n in G.T[t]["nodeIds"]})
     if stalls:
-        mspans, mrows = {}, []
-        for k, (tid, chain, lo, hi, metres) in enumerate(stalls):
-            pieces = span_pieces(S, chain, lo, hi)
-            if len(pieces) != 1:
-                raise SystemExit("%s: the museum stall %s doesn't hold as one span" % (MUSEUM, tid))
-            key = "t" if k == 0 else "t%d" % (k + 1)
-            mspans[key] = pieces[0][1]
-            span_chains["%s.%s" % (MUSEUM, key)] = pieces[0][0]
-            mrows.append({"span": key, "track": tid, "locations": pieces[0][1], "metres": metres})
         msegs = [s for _, chain, _, _, _ in stalls for s in chain]
-        chains[MUSEUM] = msegs
-        mpos = midpoint(S, N, stalls[len(stalls) // 2][1])
-        cs = areas.setdefault("A.CS", {"name": MUSEUM_NAME, "radius": 0.0, "tagColor": "3399ffff", "position": mpos,
-                                       "industries": {}})
-        cs["radius"] = max(cs["radius"], round(math.hypot(mpos[0] - cs["position"][0], mpos[2] - cs["position"][2]) + 150.0, 1))
-        cs["industries"][MUSEUM] = {
-            "name": MUSEUM_NAME, "position": mpos, "usesContract": False, "trackSpans": mspans,
-            "components": {"interchange": {"kind": "Interchange", "name": MUSEUM_NAME, "carTypeFilter": "*",
-                                           "trackSpans": sorted(mspans, key=lambda x: (len(x), x))}}}
-        museum = {"id": MUSEUM, "name": MUSEUM_NAME, "component": MUSEUM + ".interchange", "lowerEnd": "buffer",
-                  "spans": mrows, "metres": round(sum(r["metres"] for r in mrows), 1), "segments": msegs}
-    # ---- a water column by the interchange: Main.rl's world probe (tools/tables/build.py WORLD_PROBE)
-    first = isegs[0]
-    fend = "a" if S[first]["a"] == start else "b"
+        museum = {"name": MUSEUM_NAME, "interchange": False, "stalls": [tid for tid, *_ in stalls],
+                  "metres": round(sum(r[4] for r in stalls), 1), "segments": msegs}
+    # ---- passenger stops on DV's -LP tracks (passenger_stops)
+    taken = {s for v in data["industries"].values() for s in v["segments"]} | set(isegs) | (set(museum["segments"]) if museum else set())
+    found_segs = set(segments_named(load_json(tables_from).get("foundLocos", {}))) if tables_from else set()
+    stations_ops, lines_ops, pax_rep, pax_chains = passenger_stops(S, N, inc, sel_yards, taken, areas, found_segs)
+    # the line's legs as the game routes them: the loco services keep off them where they can (service.plan avoid)
+    pax_legs = leg_routes(stations_ops, lines_ops)
+    pax_rep["legRoutes"] = [{"line": lid, "from": a, "to": b, "segments": None if segs is None else len(segs)}
+                            for lid, a, b, segs in pax_legs]
+    pax_avoid = sorted({x for *_, segs in pax_legs for x in segs or ()})
+    # ---- a water column: Main.rl's world probe (tools/tables/build.py WORLD_PROBE). At the Harbor's loco service
+    # (DV's pitstops there) in a whole-map build, else by the interchange's outer end; on a side clear of all track.
+    nearest = lambda q: min(stations, key=lambda y: (math.hypot(q[0] - stations[y]["pos"][0], q[2] - stations[y]["pos"][2]), y))
+    pits = [(p["pos"][0] + common.OFFSET[0], p["pos"][2] + common.OFFSET[2])
+            for p in load_json(common.STATIONS).get("pitstops", []) if nearest(p["pos"]) == subset.HARBOR]
+    col = None
+    if whole and pits:
+        near = sorted({T.segs[int(T.SI[k])] for x, z in pits for k in T.near(x, z, COLUMN_NEAR)
+                       if math.hypot(T.X[k] - x, T.Z[k] - z) <= COLUMN_NEAR})
+        col = column_spot(T, near, pits)
+        if col:
+            col["at"] = "the Harbor's loco service"
+    if col is None:
+        p0, _ = T.pose(isegs[0], WATER_ALONG if S[isegs[0]]["a"] == start else T.curve(isegs[0])[2] - WATER_ALONG)
+        col = column_spot(T, isegs, [(p0[0], p0[2])])
+        if col is None:
+            raise SystemExit("no spot for the water column by the interchange clear of every track")
+        col["at"] = "by the interchange"
     objects = {"dv-water-column": {
         "kind": "Builtin", "builtinId": "water-column",
-        "anchor": {"location": "%s|%s|20" % (first, fend), "offset": [0.0, 0.0, 0.0], "angle": 90.0, "snapToTerrain": False},
-        "position": common.to_game(common.geom.bez(common.curve(N, S[first]), 0.1)), "rotation": [0.0, 0.0, 0.0],
-        "scale": [1.0, 1.0, 1.0]}}
+        "anchor": {"location": col["location"], "offset": [0.0, 0.0, 0.0], "angle": col["angle"], "snapToTerrain": False},
+        "position": col["position"], "rotation": col["rotation"], "scale": [1.0, 1.0, 1.0]}}
     # ---- DV's water: river builtins (tools/dvpack/water.py); DVRR_WATER = off (default) | harbor | all
     if whole:
         import water  # noqa: E402  tools/dvpack/water.py
@@ -411,12 +491,42 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     m = {"graph": {"groups": {}, "nodes": dict(sorted(gn.items())), "segments": dict(sorted(gs.items())),
                    "turntables": dict(sorted(gt.items()))},
          "ops": {"areas": dict(sorted(areas.items()))}, "objects": objects, "spawns": spawn}
+    if stations_ops:
+        m["ops"]["stations"] = stations_ops
+    if lines_ops:
+        m["ops"]["lines"] = lines_ops
     ctx = {"m": m, "S": S, "N": N, "inc": inc, "industries": industries, "turntables": tts, "G": G, "chains": chains,
-           "spanChains": span_chains, "spanSplits": splits, "whole": whole}
+           "spanChains": span_chains, "spanSplits": splits, "whole": whole, "paxChains": pax_chains, "paxLegs": pax_legs}
     # ---- signs
     posts = load_json(common.SIGNS)
     bds, brep, bstats = signmod.boards(S, N, inc, posts)
     ctx["boards"] = brep
+    # ---- switch stands: the game stands one left of a switch's normal leg seen from the points; where another track
+    # passes through that spot (most are ladders, a switch just past another's frog) or a board stands on it, and the
+    # right is clear, the node says flipSwitchStand (checks.stand_spots, stand_flips). gn's node dicts are m's, so
+    # this lands in Map.json, written in the editor's order: before isDiamond.
+    stand_rows = checks.stand_spots(gn, gs, T=T, boards=[(b["px"], b["pz"]) for b in bds.values()])
+    stand_flips = checks.stand_flips(stand_rows)
+    for n in stand_flips:
+        dia = gn[n].pop("isDiamond", None)
+        gn[n]["flipSwitchStand"] = True
+        if dia is not None:
+            gn[n]["isDiamond"] = dia
+    stand_rep = {"switches": len(stand_rows), "flipped": len(stand_flips),
+                 "fouledByDefault": sum(1 for r in stand_rows.values()
+                                        if r["clearDefault"] is not None and r["clearDefault"] < 0),
+                 "boardOnDefault": sum(1 for r in stand_rows.values()
+                                       if r["boardDefault"] is not None and r["boardDefault"] < checks.STAND_BOARD),
+                 "worstDefault": sorted(([n, r["clearDefault"], r["nearDefault"]] for n, r in stand_rows.items()
+                                         if r["clearDefault"] is not None), key=lambda x: (x[1], x[0]))[:10]}
+    # ---- engine service at DV's loco services: repair track, parts, diesel, water, coal (service.py)
+    svc, svc_rep = service_stations(S, N, G, gs, gn, gt, T, data, stations, sel_yards, whole, inc, tables_from,
+                                    [s for s in isegs] + (museum["segments"] if museum else []),
+                                    [r["flipped" if gn[n].get("flipSwitchStand") else "default"]
+                                     for n, r in sorted(stand_rows.items())],
+                                    [(b["px"], b["pz"]) for b in bds.values()], col, objects, log, pax_avoid)
+    for st in svc:
+        add_station(st, S, N, areas, objects, span_chains, chains)
     bstats["postsWithSpeedPlates"] = sum(1 for p in posts if signmod.limits.plates(p) is not None)
     bstats["posts"] = len(posts)
     bstats["speedPlates"] = sum(1 for p in posts for k, v in p["plates"] if k.startswith("SpeedLimit") and v.strip().isdigit())
@@ -431,6 +541,9 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
                                                probes=[(p[2][0], p[2][2]) for p in probes]
                                                + [(x, z) for _, x, z in bprobes], whole=whole, log=log,
                                                procs=jobs)
+    if whole:   # Railroader's buildings at DV's stations (tools/dvpack/scenery.py); terrain.build flattened their pads
+        import scenery  # noqa: E402
+        objects.update(scenery.objects(scenery.plan(S, N, inc)))
     ctx["boardGround"] = {k: g for (k, _, _), g in zip(bprobes, got[len(probes):])}
     got = got[:len(probes)]
     ctx["probeRows"] = [(p[0], p[1], p[2], p[2][1] - g) for p, g in zip(probes, got)]
@@ -439,7 +552,7 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     pack_id, map_id, terrain_id = "dv/" + name, "dv/%s-map" % name, "dv/%s-terrain" % name
     about = ("Derail Valley's map" if whole else "A slice of Derail Valley's map (yards %s)" % ", ".join(sel_yards)) \
         + ", built from your own copy of the game. Freight moves yard to yard" \
-        + ("; bought equipment arrives at the City South Museum." if museum else ".")
+        + ("; bought equipment arrives at the Harbor." if whole else ".")
     info = {"identifier": pack_id, "name": "Derail Valley" + (": " + " + ".join(yards) if not whole else ""),
             "author": "Crayon", "version": VERSION, "description": about,
             "dependencies": {"required": ["rr/game >=0.6.3"]}}
@@ -459,7 +572,8 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     signs_bytes = (json.dumps(signs_json, indent=1) + "\n").encode("utf-8")
     small["Scripts/Signs.json"] = signs_bytes
     spot = engine_spot(G, inc, data, isegs)
-    scripts, srep = script_files(industries, sel_yards, map_id, tables_from, spot, inc_set)
+    parts_full = {st["id"]: service_mod().STORAGE["parts"] for st in svc if st["chain"]}
+    scripts, srep = script_files(industries, sel_yards, map_id, tables_from, spot, inc_set, parts_full)
     srep["engineSpotOwn"] = spot
     small.update(scripts)
     for rel in sorted(small):
@@ -467,15 +581,23 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     report = {"name": name, "pack": pack_id, "yards": sel_yards,
               "transform": {"add": list(common.OFFSET), "rule": "game = DV + add; headings unchanged"},
               "selection": sel, "priority": prio_rep, "industries": sorted(industries), "industriesSkipped": skipped,
-              "interchange": inter, "museum": museum,
+              "interchange": inter, "museum": museum, "switchStands": stand_rep, "waterColumn": col,
+              "service": svc_rep, "passenger": pax_rep,
               "terrain": trep, "signs": bstats, "scripts": srep, "packBytes": sink.bytes, "files": len(sink.sha),
               "seconds": round(time.time() - t0, 1)}
     return small, signs_bytes, report, ctx
 
 
-def script_files(industries, yards, map_id, tables_from, spot, inc_set):
+def service_mod():
+    import service  # noqa: E402  tools/dvpack/service.py
+    return service
+
+
+def script_files(industries, yards, map_id, tables_from, spot, inc_set, parts_full=None):
     """Scripts/: the refill (relay/Scripts/Main.rl as it is, which carries the signs hook, and Config.json) and the
-    signs script; Tables.json only when --tables names one, cut to this pack's yards."""
+    signs script; Tables.json only when --tables names one, cut to this pack's yards, with partsFull: each loco
+    service with a repair track, its industry and its repair parts store's room in lb (Main.rl sets the store to
+    partsStart once a save)."""
     out, rep = {}, {}
     main = open(os.path.join(common.RELAY_SCRIPTS, "Main.rl"), encoding="utf-8").read().replace("\r\n", "\n")
     if 'import "./Signs" as dvSigns' in main and "dvSigns.reconcileSigns()" in main:
@@ -487,6 +609,8 @@ def script_files(industries, yards, map_id, tables_from, spot, inc_set):
     out["Scripts/Signs.rl"] = open(os.path.join(common.RELAY_DV, "Signs.rl"), "rb").read()
     if tables_from:
         tab, how = cut_tables(load_json(tables_from), industries, yards, map_id, spot, inc_set)
+        if parts_full:
+            tab["partsFull"] = dict(sorted(parts_full.items()))
         out["Scripts/Tables.json"] = (json.dumps(tab, indent=1) + "\n").encode("utf-8")
         rep["tables"] = how
     else:
@@ -549,6 +673,7 @@ def cut_tables(tab, industries, yards, map_id, spot, inc_set):
         t["engineSpot"] = {"segment": spot["segment"], "end": spot["end"], "distance": spot["distance"]}
     else:
         how["engineSpot"] = "kept %s" % es["segment"]
+    t.pop("service", None)
     t["map"] = map_id
     t["stateIndustry"] = STATE_INDUSTRY
     t["interchange"] = INTERCHANGE + ".interchange"
@@ -580,6 +705,427 @@ def engine_spot(G, inc, data, avoid):
                     best = (key, {"segment": sid, "end": e, "distance": 20.0, "metres": s["_length"],
                                   "dvSpawnTrack": key[0] == 0})
     return best[1] if best else None
+
+
+# ---------------------------------------------------------------------------------------------- engine service
+
+SERVICE_NAMES = {"repair": "Repair Track", "parts": "Repair Track", "diesel": "Diesel Stand", "coal": "Coaling Tower"}
+
+
+def service_stations(S, N, G, gs, gn, gt, T, data, stations, sel_yards, whole, inc, tables_from, no_take, stands,
+                     boards, col, objects, log, avoid=()):
+    """The loco services (service.plan) for this pack: [station], report. Stations take no passenger track (DV's -LP
+    stops and -SP coach storage, PAX_TRACK), no freight track (any of
+    the refill's industries, DV's loading tracks too: a second repair track on one would muddle the game's repair
+    estimate, which takes the first it finds; a fuel track may be a loading track, soft), no found locomotive's
+    track, nor the interchange's or a museum delivery stall; the museum's repair stall comes first for a repair
+    track. The water column already placed (Main.rl's world probe) is its station's column, so its track comes
+    first for a fuel track. avoid: the passenger line's legs as the game routes them, which a station takes last."""
+    import service  # noqa: E402  tools/dvpack/service.py
+    import dvterrain  # noqa: E402  tools/terrain/dvterrain.py
+    every = {y: st for y, st in stations.items()}
+    near_yard = lambda x, z: min(every, key=lambda y: (math.hypot(x - every[y]["pos"][0], z - every[y]["pos"][2]), y))
+    # each with what DV sells there (stations.json offers: repair, diesel, water, coal), all of it when not said
+    pits = [(p["pos"][0] + common.OFFSET[0], p["pos"][1], p["pos"][2] + common.OFFSET[2],
+             tuple(p["offers"]) if "offers" in p else service.ALL_OFFERS)
+            for p in load_json(common.STATIONS).get("pitstops", []) if near_yard(p["pos"][0], p["pos"][2]) in sel_yards]
+    exclude, soft = set(no_take), set()
+    exclude.update(s for s in gs if PAX_TRACK.match(s.split(".")[0]))     # passenger stops and coach storage
+    for v in data["industries"].values():
+        exclude.update(v["segments"])
+        if v["kind"] == "loading":
+            soft.update(v["segments"])
+    if tables_from:
+        exclude.update(segments_named(load_json(tables_from).get("foundLocos", {})))
+    # a loading track a found locomotive stands on, or one the interchange or the museum takes, is no fuel track
+    soft -= set(no_take) | (set(segments_named(load_json(tables_from).get("foundLocos", {}))) if tables_from else set())
+    props = []
+    if whole:
+        import scenery  # noqa: E402
+        for pr in scenery.plan(S, N, inc):
+            props += [(r[0] + common.OFFSET[0], r[1] + common.OFFSET[2]) + tuple(r[2:]) for r in pr["mask"]]
+    # No facility within checks.FOUND_CLEAR of a found locomotive (checks.found_check): each eighth of every found
+    # consist as a square prop mask that much and a metre wider each way.
+    if tables_from:
+        h = checks.FOUND_CLEAR + 1.0
+        props += [(x, z, h, h, 0.0) for x, z in found_points(gs, gn, load_json(tables_from).get("foundLocos") or {})]
+    fixed = [{"kind": "water", "builtin": "water-column", "segment": col["location"].split("|")[0],
+              "location": col["location"], "angle": col["angle"], "position": col["position"],
+              "rotation": col["rotation"], "id": "dv-water-column",
+              "rect": service.rect_of("water-column", col["position"], col["rotation"][1])}]
+    tts = [(t["position"][0], t["position"][2], t["radius"]) for t in gt.values()]
+    tt_nodes = {n for t in gt.values() for n in t["nodeIds"]}
+    out = service.plan(S, gs, gn, T, pits, {y: stations[y] for y in sel_yards if y in stations}, tt_nodes, tts,
+                       exclude & set(gs), prefer={MUSEUM_REPAIR}, fixed=fixed,
+                       stands=stands, boards=boards, props=props, ground=dvterrain.Ground(),
+                       yards=[y for y in sel_yards if y in stations], named={MUSEUM_REPAIR: MUSEUM_SHOP},
+                       prefer_fuel={fixed[0]["segment"].split(".")[0]}, tt_groups=[t["nodeIds"] for t in gt.values()],
+                       soft=soft & set(gs), avoid=set(avoid) & set(gs))
+    done = sorted((st for st in out if "skipped" not in st), key=lambda st: st["id"])
+    skipped = [{"yard": st["yard"], "pits": st["pits"], "why": st["skipped"]} for st in out if "skipped" in st]
+    count = collections.Counter(f["kind"] for st in done for f in st["facilities"])
+    rep = {"stations": len(done), "pitstops": len(pits), "skipped": skipped,
+           "facilities": dict(sorted(count.items())),
+           "without": {k: [st["id"] for st in done if k in st["missing"]] for k in ("repair", "water", "diesel", "coal")},
+           "noFuelTrack": [st["id"] for st in done if not st["fuel"]],
+           "repairTracks": sum(1 for st in done if st["chain"]),
+           "dvOffers": dict(sorted(collections.Counter(k for st in out for k in st.get("offers", ())).items())),
+           "list": [{"id": st["id"], "name": st["name"], "offers": st.get("offers"), "track": st["track"],
+                     "metres": st["metres"],
+                     "ends": st["ends"], "fromPits": st["fromPits"], "pits": st["pits"],
+                     "run": st["chain"],
+                     "fuel": None if not st["fuel"] else {k: st["fuel"][k]
+                                                          for k in ("track", "metres", "ends", "chain")},
+                     "facilities": {f["kind"]: {"at": [round(v, 1) for v in f["position"]], "side": f.get("side"),
+                                                "groundBelow": f.get("groundBelow"),
+                                                "object": f.get("id") or service_object_id(st["id"], f["kind"])}
+                                    for f in st["facilities"]},
+                     "missing": st["missing"]} for st in done]}
+    if not QUIET:
+        log("service: %d loco services, %s" % (len(done), rep["facilities"]))
+    return done, rep
+
+
+def passenger_stops(S, N, inc, sel_yards, taken, areas, found=()):
+    """DV's -LP tracks as the base game's passenger stops: per town, an industry P.<yard> ("<area> Station", no
+    components: the stop is the station's, StationDTO.passengerStop) in the town's area, and a station keyed by the
+    yard in lower case, its code the yard's, its spans one per -LP track (more where span_pieces splits one), PAX_INSET
+    m in from the track's ends. A track any of `taken` (freight, the interchange, the museum) or `found` (a found
+    locomotive's track, tools/tables/build.py) shares a segment with is left out. Lines: PAX_LINES (none when
+    PAX_LINES_ON is False), with the stops this pack has, entry keys water._keys, traverse times from the track
+    distance between consecutive stops. Returns (stations, lines, report, {stop id: {span key: chain}})."""
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for sid in inc:
+        mt = PAX_TRACK.match(sid.split(".")[0])
+        if mt and mt.group(2) == "LP" and mt.group(1) in sel_yards:
+            by[mt.group(1)][sid.split(".")[0]].append(sid)
+    stations, rep, pax_chains, nodes = {}, {"stops": {}, "left": []}, {}, {}
+    for y in sorted(by):
+        key, spans, rows, best = y.lower(), {}, [], None
+        for tid in sorted(by[y]):
+            segs = sorted(by[y][tid])
+            if any(s in taken for s in segs):
+                rep["left"].append({"track": tid, "why": "taken: %s" % ("the interchange" if y == "HB" else "another industry")})
+                continue
+            if any(s in found for s in segs):
+                rep["left"].append({"track": tid, "why": "a found locomotive stands on it"})
+                continue
+            ends = collections.Counter(S[s][e] for s in segs for e in "ab")
+            outer = sorted(n for n, k in ends.items() if k == 1)
+            if len(outer) != 2:
+                rep["left"].append({"track": tid, "why": "not one run"})
+                continue
+            first = [s for s in segs if outer[0] in (S[s]["a"], S[s]["b"])][0]
+            chain = order_chain(S, segs, first)
+            L = sum(S[s]["_length"] for s in chain)
+            if L - 2 * PAX_INSET < PAX_MIN:
+                rep["left"].append({"track": tid, "why": "%.0f m" % L})
+                continue
+            lo, hi = walk(S, chain, outer[0], PAX_INSET), walk(S, chain, outer[0], L - PAX_INSET)
+            short = tid[len("SY_%s_" % y):]
+            for k, p in enumerate(span_pieces(S, chain, lo, hi)):
+                sk = short if k == 0 else "%s-%d" % (short, k + 1)
+                spans[sk] = p[1]
+                pax_chains.setdefault(key, {})[sk] = p[0]
+            rows.append({"track": tid, "metres": round(L - 2 * PAX_INSET, 1)})
+            nodes.setdefault(key, set()).update(S[s][e] for s in chain for e in "ab")
+            if best is None or L > best[0]:
+                best = (L, chain)
+        if not spans:
+            continue
+        area = areas["A." + y]
+        iid = "P." + y
+        area["industries"][iid] = {"name": "%s Station" % area["name"], "position": midpoint(S, N, best[1]),
+                                   "usesContract": False, "trackSpans": {}, "components": {}}
+        stations[key] = {"code": y, "name": area["name"],
+                         "passengerStop": {"industry": iid, "trackSpans": dict(sorted(spans.items())),
+                                           "basePopulation": PAX_POP.get(y, 20)}}
+        rep["stops"][key] = {"industry": iid, "name": area["name"], "tracks": rows,
+                             "metres": round(sum(r["metres"] for r in rows), 1)}
+    import water  # noqa: E402  tools/dvpack/water.py: _keys, the game's ordinal keys
+    lines = {}
+    rep["lines"] = {}
+    for idx, (lid, lname, ys) in enumerate(PAX_LINES if PAX_LINES_ON else ()):
+        keys = [y.lower() for y in ys if y.lower() in stations]
+        if len(keys) < 2:
+            continue
+        entries, legs = {}, []
+        ek = water._keys(len(keys))
+        for i, k in enumerate(keys):
+            e = {"station": k}
+            if i + 1 < len(keys):
+                d = track_distance(S, inc, nodes[k], nodes[keys[i + 1]])
+                if d is None:
+                    raise SystemExit("passenger line %s: no track from %s to %s" % (lid, k, keys[i + 1]))
+                e["traverseTimeToNext"] = int(round(d / PAX_MPS))
+                legs.append([k, keys[i + 1], round(d / 1000.0, 1)])
+            entries[ek[i]] = e
+        lines[lid] = {"name": lname, "stations": entries}
+        if idx:
+            lines[lid] = {"name": lname, "order": 100 * idx, "stations": entries}
+        rep["lines"][lid] = {"name": lname, "legsKm": legs}
+    return stations, lines, rep, pax_chains
+
+
+def track_distance(S, inc, src, dst):
+    """The shortest track distance in m from any node of src to any of dst over the pack's segments (no turning
+    rule: an estimate, for the timetable), or None."""
+    adj = collections.defaultdict(list)
+    for sid in inc:
+        s = S[sid]
+        adj[s["a"]].append((s["b"], s["_length"]))
+        adj[s["b"]].append((s["a"], s["_length"]))
+    dist = {n: 0.0 for n in src}
+    pq = [(0.0, n) for n in sorted(src)]
+    heapq.heapify(pq)
+    while pq:
+        d, n = heapq.heappop(pq)
+        if n in dst:
+            return d
+        if d > dist.get(n, float("inf")):
+            continue
+        for m2, L in adj[n]:
+            if d + L < dist.get(m2, float("inf")):
+                dist[m2] = d + L
+                heapq.heappush(pq, (d + L, m2))
+    return None
+
+
+def fractional_key(k):
+    """Whether k is a line entry key the game takes (FractionalIndex.IsValid, as OpsDataChecks words it):
+    lowercase letters, not ending in 'a'."""
+    return isinstance(k, str) and re.fullmatch(r"[a-z]+", k) is not None and not k.endswith("a")
+
+
+def line_issues(stations, lines):
+    """OpsDataChecks.CheckLines and CheckMap's on-no-line, Railroader 0.6.3: [(rule, line or station, message)].
+    Lines in order (order, then id); each needs two entries, keys fractional_key, stations that exist, none twice. The
+    first is the main: the next may not tie its order; every other line is a branch that starts or ends at a main
+    station (StationLines.TryFindJunction: one end on the main, the other not), has no main station between its ends,
+    joins at a passenger stop and shares that junction with no other branch. A stop on no line has no neighbours
+    (lines replace the legacy neighbours): on-no-line."""
+    out = []
+    order = sorted(((k, v) for k, v in (lines or {}).items() if v is not None),
+                   key=lambda kv: (kv[1].get("order", 0), [ord(c) for c in kv[0]]))
+    entries = lambda ln: [e for _, e in sorted((ln.get("stations") or {}).items(), key=lambda kv: [ord(c) for c in kv[0]])
+                          if e is not None]
+    is_stop = lambda k: k in stations and (stations[k] or {}).get("passengerStop") is not None
+    for lid, ln in order:
+        es = entries(ln)
+        if len(es) < 2:
+            out.append(("too-short", lid, "line %s needs at least two stations" % lid))
+        for k in (ln.get("stations") or {}):
+            if not fractional_key(k):
+                out.append(("entry-key", lid, "line %s has entry key %r: lowercase letters, not ending in 'a'" % (lid, k)))
+        seen = set()
+        for e in es:
+            st = e.get("station")
+            if st is None or st not in stations:
+                out.append(("missing-station", lid, "line %s lists station %s, which does not exist" % (lid, st)))
+            elif st in seen:
+                out.append(("repeated-station", lid, "line %s lists station %s more than once" % (lid, st)))
+            else:
+                seen.add(st)
+    if order:
+        main_id, main = order[0]
+        if len(order) > 1 and order[1][1].get("order", 0) == main.get("order", 0):
+            out.append(("tied-main", order[1][0], "lines %s and %s both have the lowest order" % (main_id, order[1][0])))
+        on_main = {e.get("station") for e in entries(main) if e.get("station") is not None}
+        junctions = {}
+        for lid, ln in order[1:]:
+            es = [e for e in entries(ln) if e.get("station") in stations]
+            if not es:
+                continue
+            first = es[0]["station"] in on_main
+            last = len(es) > 1 and es[-1]["station"] in on_main
+            inner = any(e["station"] in on_main for e in es[1:-1])
+            if first == last or inner:
+                out.append(("branch-join", lid, "branch %s must start or end at a station on the main (%s), and share "
+                                                "no other station with it" % (lid, main_id)))
+                continue
+            j = es[0]["station"] if first else es[-1]["station"]
+            if not is_stop(j):
+                out.append(("junction-not-stop", lid, "branch %s joins the main at %s, which must be a passenger stop"
+                            % (lid, j)))
+            if j in junctions:
+                out.append(("shared-junction", lid, "branches %s and %s both join the main at %s" % (junctions[j], lid, j)))
+            else:
+                junctions[j] = lid
+    on_lines = {e.get("station") for _, ln in order for e in entries(ln)}
+    for k in sorted(stations):
+        if is_stop(k) and k not in on_lines and not (stations[k]["passengerStop"].get("neighbors") and not order):
+            out.append(("on-no-line", k, "station %s is on no line, so passengers can't travel to or from it" % k))
+    return out
+
+
+def leg_routes(stations, lines, max_iter=PAX_ROUTE_ITER):
+    """Each line's legs, stop to stop, as the game's connectivity check searches them (CheckTrackConnectivity: from a
+    stop's first span's lower end, its spans in key order, to the next stop's; HeuristicCosts.Zero, so diverging and
+    throws cost nothing): [(line, from, to, [segments] or None)]. Without the route search, the track's shortest
+    path (no turning rule) stands in."""
+    out = []
+    if not checks.HAVE_ROUTES:
+        return out
+    import routes  # noqa: E402  tools/track/routes.py
+    g = checks.span_graph()
+    first = lambda k: sorted(stations[k]["passengerStop"]["trackSpans"].items())[0][1][0].split("|")
+    loc = lambda x: (x[0], g.ends[x[0]][0 if x[1] == "a" else 1], float(x[2]))
+    for lid, ln in sorted((lines or {}).items()):
+        ks = [e["station"] for _, e in sorted(ln["stations"].items()) if e["station"] in stations]
+        for a, b in zip(ks, ks[1:]):
+            srch = routes.S(g, loc(first(b)), 0, max_iter=max_iter, diverging=0, throw=0)
+            r = srch.search(loc(first(a)))
+            segs = None
+            if r is not None:
+                segs = []
+                while r is not None:
+                    if not segs or segs[-1] != r.loc[0]:
+                        segs.append(r.loc[0])
+                    r = r.parent
+                segs = segs[::-1]
+            out.append((lid, a, b, segs))
+    return out
+
+
+def passenger_check(ctx, small):
+    """Each passenger stop: its industry exists with no spans or components of its own, the codes are unique, each
+    line's stations exist, and no stop span shares a segment with any industry's span (freight, interchange, museum,
+    loco services), a refill track or a found locomotive's spot (Scripts/Tables.json); and each span's route, as the
+    game finds it between its ends, is its own track (checks.span_route)."""
+    m = ctx["m"]
+    stations = m["ops"].get("stations", {})
+    inds = {iid: ind for a in m["ops"]["areas"].values() for iid, ind in a["industries"].items()}
+    used = collections.defaultdict(set)
+    for k, chain in ctx["spanChains"].items():
+        for s in chain:
+            used[s].add(k.rsplit(".", 1)[0])
+    tab = small.get("Scripts/Tables.json")
+    tsegs = collections.defaultdict(set)
+    if tab:
+        t = json.loads(tab.decode("utf-8"))
+        for cid, v in (t.get("tracks") or {}).items():
+            for s in segments_named(v):
+                tsegs[s].add("refill " + cid)
+        for s in segments_named(t.get("foundLocos", {})):
+            tsegs[s].add("found locomotive")
+    bad, codes = [], collections.Counter(st["code"] for st in stations.values())
+    for c, n in codes.items():
+        if n > 1:
+            bad.append("code %s used %d times" % (c, n))
+    for key, st in stations.items():
+        ps = st.get("passengerStop")
+        if not ps:
+            continue
+        ind = inds.get(ps["industry"])
+        if ind is None:
+            bad.append("%s: no industry %s" % (key, ps["industry"]))
+        elif ind["trackSpans"] or ind["components"]:
+            bad.append("%s: industry %s has spans or components" % (key, ps["industry"]))
+        for sk, chain in ctx["paxChains"].get(key, {}).items():
+            if checks.HAVE_ROUTES and checks.span_route(*ps["trackSpans"][sk]) != chain:
+                bad.append("%s %s: the game's route between its ends isn't the track" % (key, sk))
+            for s in chain:
+                for who in sorted(used.get(s, ())) + sorted(tsegs.get(s, ())):
+                    bad.append("%s %s: %s on %s" % (key, sk, who, s))
+    issues = line_issues(stations, m["ops"].get("lines"))
+    for rule, who, msg in issues:
+        if rule != "on-no-line" or PAX_LINES_ON:
+            bad.append(msg)
+    unconnected = []
+    for lid, a, b, segs in ctx.get("paxLegs") or ():
+        if segs is None:
+            unconnected.append("%s %s-%s" % (lid, a, b))
+            bad.append("line %s: no route from %s to %s within %d iterations (CheckTrackConnectivity)"
+                       % (lid, a, b, PAX_ROUTE_ITER))
+    return {"pass": not bad, "lineIssues": [list(x) for x in issues], "legs": len(ctx.get("paxLegs") or ()), "stops": len(stations), "spans": sum(len(st["passengerStop"]["trackSpans"]) for st in stations.values()),
+            "problems": bad[:20]}
+
+
+def found_points(gs, gn, fl):
+    """(x, z) in game coordinates at every eighth of each found locomotive's consist (tables foundLocos), on its
+    segments' chords, as checks.found_check measures them."""
+    out = []
+    for sp in fl.get("spots", []):
+        tr = fl["tracks"][sp["track"]]
+        for i in range(9):
+            u, acc = sp["u"] + sp["metres"] * i / 8.0, 0.0
+            for p in tr["parts"]:
+                n = p["to"] - p["from"]
+                if u <= acc + n or p is tr["parts"][-1]:
+                    seg = gs[p["segment"]]
+                    a = gn[seg[p["farEnd"]]]["position"]
+                    b = gn[seg["b" if p["farEnd"] == "a" else "a"]]["position"]
+                    f = (p["from"] + u - acc) / max(math.dist(a, b), 1e-6)
+                    out.append((a[0] + (b[0] - a[0]) * f, a[2] + (b[2] - a[2]) * f))
+                    break
+                acc += n
+    return out
+
+
+def service_object_id(sid, kind):
+    return "dv-service-%s-%s" % (sid.split(".", 1)[1].lower(), kind)
+
+
+def station_spans(S, st_id, run, letter, spans, span_chains):
+    """The run's span (run: chain, start, lo, hi) as the industry's spans <letter>, <letter>2, ...: their keys and
+    the segments they take."""
+    chain, start = run["chain"], run["start"]
+    lo, hi = walk(S, chain, start, run["lo"]), walk(S, chain, start, run["hi"])
+    i0 = chain.index(lo[0]) if lo[0] in chain else 0
+    i1 = chain.index(hi[0]) if hi[0] in chain else len(chain) - 1
+    pieces = span_pieces(S, chain[i0:i1 + 1], lo, hi)
+    keys = []
+    for k, p in enumerate(pieces):
+        key = letter if k == 0 else "%s%d" % (letter, k + 1)
+        spans[key] = p[1]
+        span_chains["%s.%s" % (st_id, key)] = p[0]
+        keys.append(key)
+    return sorted(keys, key=lambda x: (len(x), x)), chain[i0:i1 + 1]
+
+
+def add_station(st, S, N, areas, objects, span_chains, chains):
+    """One loco service into the map: its industry and its facilities' Builtins. As the base game's engine services:
+    the repair track and the repair parts unloader on the repair span (t), the diesel and coal unloaders, for each
+    fuel it has a stand or tower for, on the fuel track's span (f), which also holds the stand, tower and column. A
+    station with no repair track (DV repairs nothing there) has no parts; one with only a water column has no
+    industry at all (the column takes no supply)."""
+    spans = {}
+    import service  # noqa: E402
+    have = {f["kind"] for f in st["facilities"]}
+    keys, rchain = station_spans(S, st["id"], st, "t", spans, span_chains) if st["chain"] else ([], [])
+    fkeys, fchain = station_spans(S, st["id"], st["fuel"], "f", spans, span_chains) \
+        if st["fuel"] and (st["chain"] or have & {"diesel", "coal"}) else ([], [])
+    comps = {}
+    if st["chain"]:
+        comps["repair"] = {"kind": "RepairTrack", "repairPartsLoadId": PARTS_LOAD, "canOverhaul": True,
+                           "name": "%s %s" % (st["name"], SERVICE_NAMES["repair"]), "trackSpans": keys,
+                           "carTypeFilter": "*"}
+    for kind in ("parts", "diesel", "coal"):
+        if (kind == "parts" and not st["chain"]) or (kind != "parts" and kind not in have):
+            continue
+        comps[service.COMPONENT[kind]] = {
+            "kind": "IndustryUnloader", "loadId": service.LOADS[kind], "carUnloadRate": service.RATE[kind],
+            "storageConsumptionRate": 0.0, "maxStorage": service.STORAGE[kind], "orderAwayEmpties": False,
+            "orderLoads": False, "name": "%s %s" % (st["name"], SERVICE_NAMES[kind]),
+            "trackSpans": keys if kind == "parts" else fkeys}
+    if comps:
+        chains[st["id"]] = rchain + fchain
+        pos = midpoint(S, N, rchain or fchain)
+        area = areas["A." + st["yard"]]
+        area["industries"][st["id"]] = {"name": st["name"], "position": pos, "usesContract": False,
+                                        "trackSpans": spans, "components": dict(sorted(comps.items()))}
+        area["radius"] = max(area["radius"], round(math.hypot(pos[0] - area["position"][0],
+                                                              pos[2] - area["position"][2]) + 150.0, 1))
+    for f in st["facilities"]:
+        if f.get("fixed"):
+            continue
+        o = {"kind": "Builtin", "builtinId": f["builtin"],
+             "anchor": {"location": f["location"], "offset": [0.0, 0.0, 0.0], "angle": f["angle"], "snapToTerrain": False}}
+        if f["kind"] in ("diesel", "coal"):
+            o["params"] = {"supply": "industry", "sourceIndustryId": st["id"]}
+        o.update({"position": f["position"], "rotation": f["rotation"], "scale": [1.0, 1.0, 1.0]})
+        objects[service_object_id(st["id"], f["kind"])] = o
+    st["spans"] = spans
 
 
 # ---------------------------------------------------------------------------------------------- main
@@ -769,6 +1315,12 @@ def finish(a, yards, jobs, ident, dst, building, old, failed, sink, small, signs
         print("  checking the pack%s" % (", and building it a second time to compare" if a.check else ""), flush=True)
     t1 = time.time()
     res = checks.run(ctx, small)
+    import service  # noqa: E402
+    tab = small.get("Scripts/Tables.json")
+    fl = (json.loads(tab.decode("utf-8")).get("foundLocos") or {}) if tab else {}
+    res["service"] = service.check(ctx["m"], report["service"], ctx["spanChains"],
+                                  {sid: s["_length"] for sid, s in ctx["S"].items()}, segments_named(fl.get("tracks", {})))
+    res["passenger"] = passenger_check(ctx, small)
     res["seconds"] = round(time.time() - t1, 1)
     report["checks"] = res
     report["digest"] = sink.digest()
@@ -825,8 +1377,7 @@ def finish(a, yards, jobs, ident, dst, building, old, failed, sink, small, signs
     summary["industries"] = len(report["industries"])
     summary["interchange"] = {k: report["interchange"][k] for k in ("id", "mode", "spans", "metres")}
     if report["museum"]:
-        summary["museum"] = {k: report["museum"][k] for k in ("id", "name", "metres")}
-        summary["museum"]["spans"] = [r["locations"] for r in report["museum"]["spans"]]
+        summary["museum"] = {k: report["museum"][k] for k in ("name", "interchange", "metres")}
     summary["selection"] = {k: report["selection"][k] for k in ("segments", "nodes", "km", "turntables")}
     summary["checks"] = {k: ({kk: vv for kk, vv in v.items() if not isinstance(vv, (list, dict)) or kk in ("worst",)}
                              if isinstance(v, dict) else v) for k, v in res.items()}

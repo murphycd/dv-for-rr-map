@@ -12,6 +12,9 @@ Rules, for every segment a move changes:
 - Its posted limit never drops, and a capped one never goes past DV's sign (convert.posted_mph, on
   geom.posting_degrees: a fifth within geom.POST_MARGIN under the rounding edge counts as the next degree).
 - A segment in a tunnel bore keeps its liner (convert.liner_drift) within TUN_LINER, or what it had.
+- A straight yard segment (FLAG_YARD, every fifth under Y_STRAIGHT degrees as the merge or straighten_yards laid it)
+  stays straight: its curve strays at most Y_BOW m further from its own chord than it did. It may shift or turn whole
+  (a switch moving with it); no move bends a straight yard track or puts a wave in it.
 - No other track (turntable stubs too) comes nearer than min(DV's own distance there, KEEP) less SLACK (DV's taken
   as the least within FOUL m along, track within KEEP_DY in height, as convert.py's easing measures it), nor nearer
   than it already is.
@@ -38,6 +41,8 @@ lightly. Then the result is checked exactly as the game will read it (positions 
 geom.posting_degrees, switchcheck). One that breaks a rule is scaled back toward no move, or solved again without the
 units round the segments that broke it. One that raises a limit and breaks nothing is shrunk toward no move as far
 as it keeps every limit it reached, and kept; otherwise that neighbourhood stays as the merge laid it.
+
+straighten_yards, which convert.py runs before move_curves, lays the yard tracks in STRAIGHT straight (its note below).
 """
 import collections, math, sys
 
@@ -61,6 +66,8 @@ ROUND = 4            # decimals a node's position and rotation are written with
 LM_ITER = 30
 DEBUG = False        # print each Levenberg-Marquardt step
 PASSES = 2           # rounds over the segments still capped (a neighbour's move can open room)
+Y_STRAIGHT = 1.0     # degrees: a yard segment (FLAG_YARD) whose fifths read under this as the merge lays it is straight
+Y_BOW = 0.05         # m: ... and its curve strays no more than this further from its chord than as the merge laid it
 
 
 def cap_deg(need):
@@ -196,6 +203,13 @@ class Mover:
         self._switch_units()
         self.samples = {sid: self.curve_points(sid, self.pose) for sid in sorted(self.cid)}
         self.samples0 = dict(self.samples)     # as the merge laid them: what the clearance rule measures against
+        # the straight yard segments (Y_STRAIGHT): the most each may stray from its chord (Y_BOW more than it did)
+        self.ystraight = {}
+        for sid in sorted(self.span):
+            if self.S[sid].get("flags", 0) & 16:
+                P = self.curve(sid, self.pose0)
+                if max(geom.raw_degrees(P)) < Y_STRAIGHT:
+                    self.ystraight[sid] = float(self.bow(self.samples0[sid]).max()) + Y_BOW
         self.cells = collections.defaultdict(list)
         for sid, q in self.samples.items():
             for k in sorted({(int(x // 16), int(z // 16)) for x, z in q[:, [0, 2]]}):
@@ -595,7 +609,9 @@ class Mover:
                 out[e] = np.concatenate([(1.0 if d["capped"] else w) * np.maximum(f - d["T"], 0.0),
                                          w * 10.0 * np.maximum(lat - (d["off"] - 0.03), 0.0),
                                          w * 10.0 * np.maximum(np.abs(dh) - (d["hgt"] - 0.01), 0.0),
-                                         w * 10.0 * np.maximum(need + 0.03 - now, 0.0)])
+                                         w * 10.0 * np.maximum(need + 0.03 - now, 0.0)] +
+                                        ([w * 10.0 * np.maximum(self.ybend(e, q) + 0.01, 0.0)]
+                                         if e in self.ystraight else []))
             return out
 
         def state(x):
@@ -650,6 +666,19 @@ class Mover:
                 break
         return x
 
+    @staticmethod
+    def bow(q):
+        """Each point of a curve's samples q: its plan distance from the curve's chord."""
+        a, b = q[0, [0, 2]], q[-1, [0, 2]]
+        u = (b - a) / max(float(np.linalg.norm(b - a)), 1e-9)
+        r = q[:, [0, 2]] - a
+        return np.abs(r[:, 0] * u[1] - r[:, 1] * u[0])
+
+    def ybend(self, e, q):
+        """Straight yard segment e posed as curve samples q: how far each point is past what it may stray from the
+        chord (positive: bent)."""
+        return self.bow(q) - self.ystraight[e]
+
     def turned(self, n):
         """How far node n has turned from the merge's heading so far, degrees."""
         return (self.pose[n][2] - self.pose0[n][2] + 180.0) % 360.0 - 180.0
@@ -693,6 +722,8 @@ class Mover:
                 bad.append("clearance %.2f m, needs %.2f" % (now[j], need[j]))
             if d["bore"] is not None and self.liner(P) > d["bore"] + 1e-6:
                 bad.append("tunnel liner %.2f m off" % self.liner(P))
+            if e in self.ystraight and float(self.ybend(e, q).max()) > 1e-6:
+                bad.append("a straight yard segment bent %.2f m off its chord" % float(self.bow(q).max()))
             p = self.posted(geom.posting_degrees(P), d["kmh"])
             if (p < d["have"]) if d["have"] else (p != 0):
                 bad.append("limit %d -> %d" % (d["have"], p))
@@ -787,6 +818,8 @@ class Mover:
                 out.add("off DV's line")
             if r["h"] > d["hgt"] - 0.02:
                 out.add("height")
+            if e in self.ystraight and float(self.ybend(e, qs[e]).max()) > -0.02:
+                out.add("a straight yard track")
             if not d["capped"] and float(fifths(r["P"]).max()) > d["T"] - 0.15:
                 out.add("a neighbour's limit")
             sq = self.line(e).project(qs[e])[2]
@@ -872,5 +905,265 @@ def move_curves(cv, g, skip_tracks, liner=None, log=print):
                 displacement=dict(max=round(max(disp), 3) if disp else 0.0, mean=round(float(np.mean(disp)), 3) if disp else 0.0),
                 turn=dict(max=round(max(turn), 3) if turn else 0.0, mean=round(float(np.mean(turn)), 3) if turn else 0.0),
                 switches_moved=sorted(k for k in mv.units if k in set(moved)),
+                yard_straight=len(mv.ystraight),
                 switches_fixed=dict(sorted(mv.stuck.items())),
                 capped_before=capped(before), capped_after=capped(after))
+
+
+# ---- yard tracks laid straight (convert.py runs this before move_curves)
+# DV tracks (class Y) whose line wavers where DV clearly meant it straight: a body between the two end transitions
+# that bows against them, beside straighter neighbours. Each is re-laid between its two end nodes (the far ends of
+# its switches' legs, which stay as the merge lays them): the body on one straight line, a single segment from each
+# end node to it, heights straight from end to end. Found with tools/track/yardscan.py (dev only).
+STRAIGHT = {
+    "Y_HB_F-02-LP": "HB passenger track: DV's body bows 0.64 m off its chord over 190 m against its end curves "
+                    "(100.7 -> 92.5 -> 93.9 -> 83.9 deg), 4.2 to 4.9 m from straight F-03-SP, with a 13 cm hump",
+    "Y_HB_D-07-L": "HB loading track: DV's body bows 1.25 m off its chord over 430 m against its end curves, 5.2 to "
+                   "6.6 m from D-06-O, which strays 0.15 m from its own chord there",
+}
+BODY_K = 0.02        # deg/m: DV's line turning less than this over BODY_W m is the body
+BODY_W = 20.0
+BODY_MIN = 80.0      # m: the shortest body
+SLIDE = 60.0         # m: how far the body's end nodes may move along DV's line to where the end segment fits best
+END_MIN = 20.0       # m: the shortest end segment, and the least a body's end node keeps from the next node
+OVERSHOOT = 0.1      # degrees an end segment's heading may swing past the straight's before it meets it (a wiggle)
+
+
+def straighten_yards(cv, g, tracks=None, log=print):
+    """Lay each DV track in `tracks` (STRAIGHT) straight between its end nodes (the note above). Changes g and
+    cv.seg_span in place; returns {track id: what it did}. Node and segment ids stay; a node that moves along the
+    track takes its segments' _dv pieces (DV metres) with it, so DV's posts still land beside their own spot."""
+    tracks = STRAIGHT if tracks is None else tracks
+    at = collections.defaultdict(list)
+    for sid in sorted(g["segments"]):
+        s = g["segments"][sid]
+        at[s["a"]].append(sid); at[s["b"]].append(sid)
+    out = {}
+    for tid in sorted(tracks):
+        out[tid] = _straighten(cv, g, at, tid, log)
+    return out
+
+
+def _straighten(cv, g, at, tid, log):
+    N, S = g["nodes"], g["segments"]
+    conv = sys.modules[type(cv).__module__]
+    keys = [k for k, t in sorted(cv.dv.tracks.items()) if t["id"] == tid]
+    if not keys:
+        log("  warning: straighten: no DV track %s" % tid)
+        return dict(done=False, why="no such DV track")
+    k = keys[0]
+    ci = next(i for i, c in enumerate(cv.chains) if any(kk == k for kk, _ in c.pieces))
+    c = cv.chains[ci]
+    b0, b1 = next((x0, x1) for x0, x1, kk, _ in c.bounds if kk == k)
+    run = sorted((s0, s1, sid) for sid, (cj, s0, s1) in cv.seg_span.items()
+                 if cj == ci and sid in S and s0 >= b0 - 1e-6 and s1 <= b1 + 1e-6)
+
+    def fail(why):
+        log("  warning: straighten %s: %s, left as is" % (tid, why))
+        return dict(done=False, why=why)
+    if not run or abs(run[0][0] - b0) > 1e-3 or abs(run[-1][1] - b1) > 1e-3 or \
+            any(abs(run[i][1] - run[i + 1][0]) > 1e-6 for i in range(len(run) - 1)):
+        return fail("its segments don't cover it end to end")
+    end_at = lambda sid, s1_end: S[sid]["a"] if cv.seg_reverse[sid] == s1_end else S[sid]["b"]
+    nodes = [end_at(run[0][2], False)] + [end_at(sid, True) for _, _, sid in run]
+    ss = [run[0][0]] + [s1 for _, s1, _ in run]
+    segs = [sid for _, _, sid in run]
+    tt = {n for t in g["turntables"].values() for n in t["nodeIds"]}
+    if len(nodes) < 4:
+        return fail("fewer than two nodes between its ends")
+    for n in nodes[1:-1]:
+        if len(at[n]) != 2 or N[n].get("isDiamond") or n in tt:
+            return fail("node %s isn't plain track" % n)
+    if any(S[sid].get("flags", 0) & ~conv.FLAG_YARD for sid in segs):
+        return fail("a bridge or tunnel on it")
+    A, B = ss[0], ss[-1]
+    # the body: the longest stretch where DV's line turns less than BODY_K deg/m over BODY_W m
+    grid = np.arange(A, B + 1e-6, 2.0)
+    tg = c.at(grid)[1]
+    yaw = np.degrees(np.unwrap(np.arctan2(tg[:, 0], tg[:, 2])))
+    w = int(round(BODY_W / 4.0))
+    low = np.zeros(len(grid), bool)
+    low[w:len(grid) - w] = np.abs(yaw[2 * w:] - yaw[:len(grid) - 2 * w]) / BODY_W < BODY_K
+    best, i = None, 0
+    while i < len(low):
+        if low[i]:
+            j = i
+            while j + 1 < len(low) and low[j + 1]:
+                j += 1
+            if best is None or j - i > best[1] - best[0]:
+                best = (i, j)
+            i = j + 1
+        else:
+            i += 1
+    if best is None or grid[best[1]] - grid[best[0]] < BODY_MIN:
+        return fail("no straight body of %.0f m" % BODY_MIN)
+    g0, g1 = float(grid[best[0]]), float(grid[best[1]])
+    # the line: least squares through DV's body, in plan; heights straight from end node to end node
+    q = c.at(np.arange(g0, g1 + 1e-6, 1.0))[0][:, [0, 2]]
+    m = q.mean(axis=0)
+    u = np.linalg.svd(q - m)[2][0]
+    if (q[-1] - q[0]) @ u < 0:
+        u = -u
+    yA, yB = N[nodes[0]]["position"][1], N[nodes[-1]]["position"][1]
+    grade = (yB - yA) / (B - A)
+    fwd = geom.unit(np.array([u[0], grade, u[1]]))
+
+    def on_line(s):
+        p = c.at(s)[0][[0, 2]]
+        x = m + ((p - m) @ u) * u
+        return np.array([x[0], yA + grade * (s - A), x[1]])
+
+    pose0 = {n: (np.array(N[n]["position"], float), geom.forward_of(*N[n]["rotation"][:2])) for n in nodes}
+    fixed = [s for s, _ in cv.fixed_points(ci)]
+    pinned = lambda s: any(abs(s - x) < 1e-3 for x in fixed)     # a limit change: stays where DV has it
+
+    sl = np.arange(A, B + 1e-6, 1.0)
+    rel = c.at(sl)[0][:, [0, 2]] - m
+    line_off = np.abs(rel[:, 0] * u[1] - rel[:, 1] * u[0])      # DV's line off the straight, every metre
+    half = (g0 + g1) / 2
+
+    def end_fit(e, s):
+        """With the body's end node e (0: the first, -1: the last) at chain s: (how far the end segment's heading
+        swings past the straight's, degrees, rounded to OVERSHOOT; the most DV's line is off the end segment or off
+        the straight between it and the body's middle, m)."""
+        pe, fe = pose0[nodes[e]]
+        if e == 0:
+            P = geom.rr_curve(pe, fe, on_line(s), fwd)
+            off = max(float(cv._project(ci, A, s, P)[0].max()), float(line_off[(sl >= s) & (sl <= half)].max()))
+        else:
+            P = geom.rr_curve(on_line(s), fwd, pe, fe)
+            off = max(float(cv._project(ci, s, B, P)[0].max()), float(line_off[(sl >= half) & (sl <= s)].max()))
+        d = geom.bez_d(P, np.linspace(0.0, 1.0, 61))
+        dev = (np.degrees(np.arctan2(d[:, 0], d[:, 2]) - math.atan2(fwd[0], fwd[2])) + 180.0) % 360.0 - 180.0
+        dev = np.where(np.abs(dev) > 90.0, (dev + 360.0) % 360.0 - 180.0, dev)   # either way along the line
+        side = np.sign(dev[0] if e == 0 else dev[-1])
+        past = float(max(0.0, (-side * dev).max())) if side else float(np.abs(dev).max())
+        return max(0.0, math.ceil(past / OVERSHOOT - 1.0)), off
+
+    mid = ss[2:-2]
+    lo1, hi1 = max(A + END_MIN, g0 - SLIDE), min(g0 + SLIDE, (mid[0] if mid else g1) - END_MIN)
+    lo2, hi2 = max((mid[-1] if mid else g0) + END_MIN, g1 - SLIDE), min(B - END_MIN, g1 + SLIDE)
+    pick = []
+    for e, s_now, lo, hi in ((0, ss[1], lo1, hi1), (-1, ss[-2], lo2, hi2)):
+        cand = [s_now] if pinned(s_now) else list(np.arange(math.ceil(lo), math.floor(hi) + 1e-6, 1.0))
+        if not cand:
+            return fail("no room for an end segment")
+        pick.append(min(cand, key=lambda s: (*end_fit(e, float(s)), abs(s - s_now))))
+    new_s = [A, float(pick[0])] + list(mid) + [float(pick[1]), B]
+    if not all(new_s[i + 1] - new_s[i] >= END_MIN - 1e-6 for i in range(len(new_s) - 1)):
+        return fail("its nodes would come too close")
+    pose = dict(pose0)
+    for n, s in zip(nodes[1:-1], new_s[1:-1]):
+        f = fwd if fwd @ pose0[n][1] >= 0 else -fwd
+        pose[n] = (on_line(s), f)
+    rot = {n: geom.rotation_of(pose[n][1]) for n in nodes[1:-1]}
+    pose_r = dict(pose0)
+    for n in nodes[1:-1]:
+        pose_r[n] = (np.round(pose[n][0], ROUND), geom.forward_of(round(rot[n][0], ROUND), round(rot[n][1], ROUND)))
+    # each segment's curve in the chain's direction (s0 to s1); the game's, from a to b, is the same curve reversed
+    # where the segment runs against the chain
+    curves = {sid: geom.rr_curve(*pose_r[nodes[i]], *pose_r[nodes[i + 1]]) for i, sid in enumerate(segs)}
+    old = {sid: geom.rr_curve(*pose0[nodes[i]], *pose0[nodes[i + 1]]) for i, sid in enumerate(segs)}
+    # the rules: limits never lower; other track no nearer than min(DV's distance, KEEP) - SLACK, or what it had
+    bad = []
+    rows = {}
+    for i, sid in enumerate(segs):
+        s0, s1 = new_s[i], new_s[i + 1]
+        P = curves[sid]
+        kmh = cv.dv_kmh(ci, s0, s1)
+        posted = conv.posted_mph(geom.posting_degrees(P), kmh)
+        had = S[sid].get("speedLimit", 0)
+        if (posted < had) if had else posted:
+            bad.append("%s's limit %d -> %d" % (sid, had, posted))
+        if geom.game_degrees(P)[0] > 38:
+            bad.append("%s reads over 38 deg" % sid)
+        rows[sid] = (s0, s1, P, kmh, posted)
+    bad += _yard_clearance(cv, g, ci, segs, curves, old, [(new_s[i], new_s[i + 1]) for i in range(len(segs))])
+    if bad:
+        return fail("; ".join(bad))
+    # write
+    for n in nodes[1:-1]:
+        N[n]["position"] = [round(float(v), ROUND) for v in pose[n][0]]
+        N[n]["rotation"] = [round(rot[n][0], ROUND), round(rot[n][1], ROUND), 0.0]
+    moved = {n: round(float(np.hypot(*(pose[n][0] - pose0[n][0])[[0, 2]])), 3) for n in nodes[1:-1]}
+    report = dict(done=True, body=[round(g0 - A, 1), round(g1 - A, 1)], line_yaw=round(rot[nodes[1]][1] % 180.0, 3),
+                  nodes=moved, along={n: round(new_s[i + 1] - ss[i + 1], 2) for i, n in enumerate(nodes[1:-1])},
+                  segments={})
+    for sid in segs:
+        s0, s1, P, kmh, posted = rows[sid]
+        s = S[sid]
+        lat, dq = cv._project(ci, s0, s1, P)[:2]
+        if cv.seg_reverse[sid]:
+            P = P[::-1]
+        deg, fif = geom.game_degrees(P)
+        before = dict(length=s["_length"], fit=s["_fit"], mph=s.get("speedLimit", 0))
+        if posted:
+            s["speedLimit"] = posted
+        else:
+            s.pop("speedLimit", None)
+        s.update(_length=round(geom.length(P), 3), _dv_length=round(s1 - s0, 3), _degrees=deg, _fifths=fif,
+                 _curve_mph=round(geom.curve_mph(deg), 1), _dv_kmh=kmh,
+                 _fit=[round(float(lat.max()), 4), round(float(np.abs(dq[:, 1]).max()), 4)],
+                 _dv=cv.dv_pieces(ci, s0, s1, cv.seg_reverse[sid]), _straight=True)
+        cv.seg_span[sid] = (ci, s0, s1)
+        report["segments"][sid] = dict(before=before, after=dict(length=s["_length"], fit=s["_fit"],
+                                                                 mph=s.get("speedLimit", 0), degrees=deg))
+    log("  straighten %s: body %.0f-%.0f m, nodes moved %s" % (tid, g0 - A, g1 - A, moved))
+    return report
+
+
+def _yard_clearance(cv, g, ci, segs, curves, old, spans):
+    """The clearance rule for re-laid segments (chain ci) against all other track, both ways: no point nearer than
+    min(DV's distance there, KEEP) less SLACK (DV's the least within FOUL m along), or than it was."""
+    N, S = g["nodes"], g["segments"]
+    pts = lambda P: geom.bez(P, np.linspace(0.0, 1.0, max(12, int(geom.length(P) / 0.5)) + 1))
+    new = np.concatenate([pts(curves[s]) for s in segs])
+    was = np.concatenate([pts(old[s]) for s in segs])
+    lo, hi = new[:, [0, 2]].min(0) - NEAR, new[:, [0, 2]].max(0) + NEAR
+    oth, stub = [], -1
+    for sid in sorted(S):
+        if sid in segs:
+            continue
+        s = S[sid]
+        a, b = N[s["a"]], N[s["b"]]
+        P = geom.rr_curve(a["position"], geom.forward_of(*a["rotation"][:2]), b["position"], geom.forward_of(*b["rotation"][:2]))
+        hull = np.asarray(P)[:, [0, 2]]      # the control points' box holds the curve
+        if np.any(hull.max(0) < lo) or np.any(hull.min(0) > hi):
+            continue
+        if sid in cv.seg_span:
+            cid = cv.seg_span[sid][0]
+        else:
+            cid, stub = stub, stub - 1
+        if cid != ci:
+            oth.append((pts(P), cid))
+    if not oth:
+        return []
+    O = Others(oth)
+    bad = []
+    c = cv.chains[ci]
+    for sid, (s0, s1) in zip(segs, spans):
+        q = pts(curves[sid])
+        ss = np.linspace(s0, s1, len(q))
+        keep = np.minimum(cv._clearance(ci, c.at(ss)[0]), KEEP)
+        wdt = max(1, int(round(FOUL / max((s1 - s0) / max(len(q) - 1, 1), 1e-6))))
+        keep = np.array([keep[max(0, j - wdt):j + wdt + 1].min() for j in range(len(keep))]) - SLACK
+        base = O.dist(pts(old[sid]), ci)
+        need = np.minimum(keep, np.interp(np.linspace(0, 1, len(q)), np.linspace(0, 1, len(base)), base))
+        now = O.dist(q, ci)
+        if np.any(now < need - 0.002):
+            j = int(np.argmin(now - need))
+            bad.append("%s %.2f m from other track at %.0f m, needs %.2f" % (sid, now[j], ss[j] - s0, need[j]))
+    # the other way: other track's points against the re-laid curves, by the same rule (DV's distance from the
+    # point to the nearest other DV line)
+    mine_new, mine_old = Others([(new, ci)]), Others([(was, ci)])
+    for q, cid in oth:
+        now = mine_new.dist(q, cid)
+        if not np.any(now < KEEP):
+            continue
+        keep = np.minimum(cv._clearance(cid, q), KEEP)
+        keep = np.array([keep[max(0, j - 4):j + 5].min() for j in range(len(keep))]) - SLACK   # FOUL m at 0.5 m
+        need = np.minimum(keep, mine_old.dist(q, cid))
+        if np.any(now < need - 0.002):
+            j = int(np.argmin(now - need))
+            bad.append("other track %.2f m from it at (%.0f, %.0f), needs %.2f" % (now[j], q[j, 0], q[j, 2], need[j]))
+    return bad

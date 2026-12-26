@@ -1756,6 +1756,22 @@ class Converter:
             x["nodes"] = [A["id"], B["id"]]
             self.diamond_of[A["id"]], self.diamond_of[B["id"]] = B["id"], A["id"]
 
+    def dv_pieces(self, ci, s0, s1, reverse=False):
+        """A segment's _dv, chain ci from s0 to s1: [DV track id, m from the track's in end at the piece's a side,
+        the same at its b side, m of the piece's start from the segment's a end (DV metres)], from a to b; reverse:
+        the segment's a end is at s1."""
+        c, dv = self.chains[ci], self.dv
+        pieces = []
+        for b0, b1, k, fwd in c.bounds:
+            x0, x1 = max(b0, s0), min(b1, s1)
+            if x1 - x0 > 1e-6:
+                d0 = (x0 - b0) if fwd else (b1 - x0)
+                d1 = (x1 - b0) if fwd else (b1 - x1)
+                pieces.append([dv.tracks[k]["id"], round(d0, 4), round(d1, 4), round(x0 - s0, 4)])
+        if reverse:
+            pieces = [[p[0], p[2], p[1], round((s1 - s0) - (p[3] + abs(p[2] - p[1])), 4)] for p in pieces[::-1]]
+        return pieces
+
     def finish(self, nodes, segs):
         dv = self.dv
         out_nodes, out_segs = {}, {}
@@ -1768,6 +1784,7 @@ class Converter:
                 {("cut", x["other"], round(x["other_s"], 4)) for x in self.diamonds if x.get("nodes")}
         fit_lat, fit_h, bore = [], [], []   # bore: (segment id, liner_drift) of each segment fitted at TUN_*, else None
         self.seg_span = {sg["id"]: (sg["chain"], sg["s0"], sg["s1"]) for sg in segs}   # for move.py
+        self.seg_reverse = {sg["id"]: sg["reverse"] for sg in segs}     # True: the segment's a end is at its s1
         used = {k for sg in segs for k in (sg["ka"], sg["kb"])}
         for key, n in nodes.items():
             if key not in used:
@@ -1793,14 +1810,7 @@ class Converter:
                 P = geom.rr_curve(na["pos"], fa, nb["pos"], fb)
             deg, fifths = geom.game_degrees(P)
             L = geom.length(P)
-            # DV coverage
-            pieces = []
-            for b0, b1, k, fwd in c.bounds:
-                x0, x1 = max(b0, s0), min(b1, s1)
-                if x1 - x0 > 1e-6:
-                    d0 = (x0 - b0) if fwd else (b1 - x0)
-                    d1 = (x1 - b0) if fwd else (b1 - x1)
-                    pieces.append([dv.tracks[k]["id"], round(d0, 4), round(d1, 4), round(x0 - s0, 4)])
+            pieces = self.dv_pieces(ci, s0, s1, sg["reverse"])    # DV coverage
             yard_len = sum(abs(p[2] - p[1]) for p in pieces if dv.by_id[p[0]]["name"].startswith("[Y]"))
             yard = yard_len > (s1 - s0) / 2
             i0, i1 = c.index(s0), c.index(s1)
@@ -1831,7 +1841,6 @@ class Converter:
             a_id, b_id = na["id"], nb["id"]
             if sg["reverse"]:
                 a_id, b_id = b_id, a_id
-                pieces = [[p[0], p[2], p[1], round((s1 - s0) - (p[3] + abs(p[2] - p[1])), 4)] for p in pieces[::-1]]
             klass = "switch leg" if (a_id in sw_nodes or b_id in sw_nodes) else ("yard" if yard else "running")
             seg = dict(a=a_id, b=b_id)
             if posted:
@@ -2020,10 +2029,12 @@ def main(argv=None):
     t0 = time.time()
     cv.eased, cv.eased_limits = [], []
     g = cv.build()
-    # the curves the game caps under DV's signs, moved a little off DV's line (move.py); the fit figures follow
+    # yard tracks whose DV line wavers, laid straight (move.STRAIGHT); then the curves the game caps under DV's
+    # signs, moved a little off DV's line (move.py; --no-move skips only this); the fit figures follow
+    straight = move.straighten_yards(cv, g, log=cv.log)
     moved = {} if a.no_move else move.move_curves(cv, g, EASE_SKIP_TRACKS, liner_drift, log=cv.log)
     for i, sid in enumerate(g["fit_ids"]):
-        if sid in g["segments"] and g["segments"][sid].get("_moved"):
+        if sid in g["segments"] and (g["segments"][sid].get("_moved") or g["segments"][sid].get("_straight")):
             g["fit_lat"][i], g["fit_h"][i] = g["segments"][sid]["_fit"]
             if g["bore"][i] is not None:
                 g["bore"][i] = (sid, g["segments"][sid]["_liner"])
@@ -2052,6 +2063,11 @@ def main(argv=None):
                                  for i, sid in enumerate(g["fit_ids"]) if sid in g["segments"]
                                  and g["segments"][sid].get("_moved") and over(g["fit_lat"][i], g["fit_h"][i], g["bore"][i])]
     report["merged"]["moved"] = moved
+    straight = dict(tracks=straight, beyond_tolerance=[
+        dict(id=sid, off_dv=g["fit_lat"][i], off_dv_height=g["fit_h"][i]) for i, sid in enumerate(g["fit_ids"])
+        if sid in g["segments"] and g["segments"][sid].get("_straight") and not g["segments"][sid].get("_moved")
+        and over(g["fit_lat"][i], g["fit_h"][i], g["bore"][i])])
+    report["merged"]["straightened"] = straight
     report["merged"]["turntable_fit"] = {"%s %s" % k: v for k, v in sorted(cv.tt_fit.items())}
     curv = collections.defaultdict(lambda: dict(over23=[], over38=[]))
     for sid, s in segs.items():

@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Derail Valley Museum: the optional DLL mod beside the Derail Valley map. build.sh builds it and lays out the
+    mod folder. It compiles against the game's own DLLs and ships none of them. GameDir is the Managed folder of a
+    Railroader install: the Steam default below, or pass -p:GameDir="<Railroader>\Railroader_Data\Managed".
+  -->
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>DvMuseum</AssemblyName>
+    <RootNamespace>DvMuseum</RootNamespace>
+    <!-- the version lives in Info.json only; the DLL takes it from there -->
+    <InfoText>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\Info.json'))</InfoText>
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($(InfoText), '"version"\s*:\s*"([^"]*)"').Groups[1].Value)</Version>
+    <GameDir Condition="'$(GameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Railroader\Railroader_Data\Managed</GameDir>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)\=DvMuseum/</PathMap>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src\**\*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Railroader.Modding"><HintPath>$(GameDir)\Railroader.Modding.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Railroader"><HintPath>$(GameDir)\Railroader.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Map.Runtime"><HintPath>$(GameDir)\Map.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Core"><HintPath>$(GameDir)\Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.PhysicsModule"><HintPath>$(GameDir)\UnityEngine.PhysicsModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(GameDir)\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
+    <!-- the game ships no Harmony: 0Harmony.dll goes beside the DLL with its MIT licence -->
+    <PackageReference Include="Lib.Harmony" Version="2.4.2" GeneratePathProperty="true" />
+  </ItemGroup>
+  <Target Name="CheckGameDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(GameDir)\Railroader.dll')" Text="Railroader.dll isn't in '$(GameDir)'. Build with -p:GameDir=&quot;&lt;your Railroader folder&gt;\Railroader_Data\Managed&quot;." />
+  </Target>
+  <Target Name="CheckInfoVersion" BeforeTargets="CoreCompile">
+    <Error Condition="'$(Version)' == ''" Text="Info.json has no &quot;version&quot;." />
+  </Target>
+  <Target Name="CopyHarmonyLicence" AfterTargets="Build">
+    <Copy SourceFiles="$(PkgLib_Harmony)\LICENSE" DestinationFiles="$(OutDir)0Harmony.LICENSE.txt" />
+  </Target>
+</Project>

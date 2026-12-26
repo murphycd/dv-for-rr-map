@@ -29,14 +29,19 @@ Shaping, under every selected segment that is not a bridge or tunnel:
 - Trestles (wood bridges): the ground under each bent's rays and each end node is raised to what the trestle needs
   (trestle_targets), unless an end would need a spire; over DV's water only under each bent, as pier footings.
 - Water, only while water.py's river strips are written (DVRR_WATER harbor or all, whole map): the floor under them
-  is lowered (dv_ground), and their Water ground class painted where the ground is under their surface.
+  is lowered (dv_ground), and their Water ground class painted where the ground is under their surface. While none
+  is drawn (the default) the dry beds rise to their shores at SHORE_GRADE (dv_ground), not as a 2:1 step.
+- Props (whole map: tools/dvpack/scenery.py's buildings at DV's stations): each foundation is flattened to the prop's
+  height and blended out over its mask's falloff; a track's core is never moved.
 - Portals (portal_cover): the ground over the rock shell of each portal prefab the game stands at a tunnel
   segment's end, a run's end or a joint inside a tunnel, raised over the shell's top, the bore's mouth left open;
   at a run's end over the shell's front beside the frame too, the cut walls raised to meet the face.
 Railroader's own roadbed then shapes 0.217 m under the rail at load.
 
 Tiles: every 500 m tile within MARGIN m of selected track (gaps in a row or column filled), 513 x 513 R16 heights over the tile's floor..ceiling, and
-a biome raster of grass (DV has no land-cover raster we read; Water under the strips), format 1, as the game writes them.
+a 256 x 256 biome raster (land_cover): DV's ground layers (tools/terrain/dvterrain.py's Splat) as Railroader's classes
+(LAYER_CLASS), the dry beds as DIRT, no trees or bushes near a track, the yards' worn ground GRAVEL, BUILT round each
+prop, Water under the strips; format 1, as the game writes them.
 """
 import contextlib, math, os, pickle, sys, tempfile, time
 
@@ -46,6 +51,7 @@ import common
 from common import TILE, RES, MASK
 
 import dvterrain  # noqa: E402  tools/terrain/dvterrain.py
+import scenery  # noqa: E402  tools/dvpack/scenery.py
 from rockshell import ROCK_A, ROCK_B, ROCK_Z, ROCK_X  # noqa: E402  tools/track/rockshell.py
 import rockshell  # noqa: E402
 
@@ -99,7 +105,49 @@ LIP = 0.3            # so the strip's edge is in the ground (no trench past it, 
                      # under LIP over the surface is raised to it
 WATER = 10           # ground class painted under the strips where the ground is under their surface
 STEP_LIMIT = 5.0     # m between neighbouring vertices: the most the offline check allows
-GRASS = 30
+# The sea and river beds while no water is drawn (no strip covers them): flat at SEA, they rise to their shore at
+# SHORE_GRADE m a metre, from the land beside them up to SHORE_TOP m over SEA, so a quay or a bank meets the dry bed
+# as a gentle shore, not a 2:1 step (the dry Harbor's 3 m ledge, marker 1 of window 6)
+SHORE_GRADE = 0.15
+SHORE_TOP = 3.5
+# Land cover: the tile's biome raster (RBIO), Railroader's classes (BiomePalette): what each draws, as tried in the game
+# (Cajon's ground-cover notes): GRASS lush meadow; SHRUB meadow with bushes and the odd small tree; TREES pine and
+# beech wood; CROPS fields; DIRT dark brown soil, no plants; GRAVEL bare brown earth with a few tufts; BUILT pale
+# mottled tan and grey-brown earth, no plants. Ground steeper than ~0.75 draws the game's Rock whatever the class.
+DIRT, GRAVEL, GRASS, SHRUB, TREES, CROPS, BUILT = 22, 23, 30, 40, 50, 70, 80
+# DV's 16 ground layers (dvterrain.Splat, names as build read them) and the class each stands for. DV's own plants
+# (its Vegetation Studio package 'DV w3', sharedassets) grow by these layers: beech, poplar and fir on the three
+# ForestFloor layers; beech, poplar and willow scattered on MS_Grass01d #6 and willow on GrassTall (bushes and trees
+# at a wood's edge: SHRUB); meadow grass and flowers on MS_Grass01d #4 and GrassDry; the yard grass on MS_Grass01d #7,
+# which every tree excludes (flat: yards, stations, towns); crops and willows on Field; rocks on the two Rock layers;
+# reeds on Mud, which is DV's sea and river bed. Earth is the bare brown of DV's steeper slopes.
+LAYER_NAMES = ("T_Earth_3d", "T_Rock_1d", "T_Rock_1d", "T_Gravel_1d", "MS_Grass01d", "T_GrassDry_1d", "MS_Grass01d",
+               "MS_Grass01d", "T_GrassTall_1d", "T_ForestFloor_5d", "T_ForestFloor_1d", "T_ForestFloor_3d",
+               "T_Field_1d", "T_Mud_1d", "T_Liquid_1d", "T_Ash_1d")
+LAYER_CLASS = (GRAVEL, BUILT, BUILT, GRAVEL, GRASS, GRASS, SHRUB, GRASS, SHRUB, TREES, TREES, TREES, CROPS, GRASS,
+               GRASS, GRASS)
+# where build reads other names (a DV update), each layer by its name: first match wins
+LAYER_WORDS = (("ForestFloor", TREES), ("GrassTall", SHRUB), ("Grass", GRASS), ("Field", CROPS), ("Rock", BUILT),
+               ("Earth", GRAVEL), ("Gravel", GRAVEL))
+COVER_NOISE = 0.35   # the classes' scores (layer weights 0..1) each take value noise of this amplitude, on a
+COVER_CELL = 9.0     # lattice this many m apart, so a border between two layers frays rather than runs straight
+# DV's meadow layer (MS_Grass01d #4) also grows DV's Fir_03_Medium, which has no texture include rule (it excludes
+# only Earth, Rock, Gravel, GrassDry, the yard grass, two ForestFloors and Field): woods of fir in patches over the
+# meadows. Its density and noise rules aren't read, so the patches are ours: where the meadow layer holds at least
+# MEADOW_MIN, two octaves of value noise (WOOD_CELLS m) over WOOD_TREES make TREES, over WOOD_SHRUB SHRUB.
+MEADOW_LAYERS = (4,)
+MEADOW_MIN = 0.5
+WOOD_CELLS = (80.0, 27.0)
+WOOD_TREES, WOOD_SHRUB = 0.12, 0.06
+# DV's own flat pads (piers, yards, towns: DV's ground within FLAT_RANGE m over FLAT_WINDOW m) grow none of DV's trees
+# (its vegetation masks), whatever their layer says: no TREES or SHRUB there
+FLAT_RANGE, FLAT_WINDOW = 0.3, 24
+BED, SHORE_BED = DIRT, GRAVEL   # DV's sea and river beds (under SEA in DV), dry: the bed, and where it rises to the shore
+TREE_CLEAR = 15.0    # m from any track's centre line (not in a tunnel) inside which no TREES (SHRUB from SHRUB_CLEAR)
+SHRUB_CLEAR = 9.0    # m: inside this, neither TREES nor SHRUB (GRASS): every sign stands within 4 m of a track
+YARD_BAND = 5.0      # m from a yard track's centre line painted GRAVEL: the worn ground of a yard, between its tracks
+PAD_EDGE, PAD_CLEAR = 2.0, 10.0   # m round a prop's foundation painted BUILT; inside PAD_CLEAR, no TREES or SHRUB
+CLEAR_PAD = 16       # biome cells read round a tile for the clearance distances (31 m)
 H = TILE / (RES - 1)  # m between vertices
 # Portal covers. Railroader stands one portal prefab at each end of every tunnel segment, at a run's end and at
 # each joint inside a tunnel alike, posed as tools/track/rockshell.py's pose: its origin on the railhead at the end
@@ -518,7 +566,8 @@ def dv_ground(ground, dx, dz, cover=None):
     tops stay). With cover (water.py's strips, water_cover: cover(x0, z0, x1, z1) -> a bool array over DV's 1 m
     cells x0..x1, z0..z1, True where a strip covers), the floor under covered water is DV's own, held between 0.25 m
     a metre down from the shore (to FLOOR_MIN) and FLOOR_TOP; covered water within INSET m of a strip's edge, and
-    covered land, stand at least LIP over SEA (the edge in the bank); water no strip covers stays at SEA.
+    covered land, stand at least LIP over SEA (the edge in the bank). Water no strip covers is a dry bed: SEA, rising
+    to its shore from SHORE_TOP m over SEA at SHORE_GRADE (the land's own height where that's lower).
     Also returns DV's own ground at the points, from the same block (as Ground answers it)."""
     x0, z0 = int(math.floor(dx.min())) - HALO, int(math.floor(dz.min())) - HALO
     x1, z1 = int(math.ceil(dx.max())) + HALO, int(math.ceil(dz.max())) + HALO
@@ -526,8 +575,9 @@ def dv_ground(ground, dx, dz, cover=None):
     zi = np.clip(np.arange(z0, z1 + 1), 0, ground.T.shape[0] - 1)
     raw = np.asarray(ground.T[np.ix_(zi, xi)], dtype=np.float64) * dvterrain.TILE_SCALE
     A = np.maximum(raw, SEA)
+    wet = raw < SEA
+    cov = None
     if cover is not None:
-        wet = raw < SEA
         if wet.any():
             cov = np.asarray(cover(x0, z0, x1, z1), dtype=bool)
             if (cov & wet).any():
@@ -536,6 +586,10 @@ def dv_ground(ground, dx, dz, cover=None):
                 shore = cone_dilate8(np.where(zone, -np.inf, SEA), SHORE_SLOPE)   # SEA less 0.25 x distance out
                 floor = np.clip(raw, np.maximum(shore, FLOOR_MIN), FLOOR_TOP)
                 A = np.where(zone, floor, np.where(cov & ~zone, np.maximum(A, SEA + LIP), A))
+    dry = wet if cov is None else wet & ~cov
+    if dry.any():   # a dry bed rises to its shore: the land beside it (capped at SEA + SHORE_TOP), less SHORE_GRADE a metre
+        shore = cone_dilate8(np.where(dry, -np.inf, np.minimum(A, SEA + SHORE_TOP)), SHORE_GRADE)
+        A = np.where(dry, np.maximum(A, shore), A)
     A = cone_dilate8(A, SLOPE)
     return dvterrain.bilinear(A, dx - x0, dz - z0), dvterrain.bilinear(raw, dx - x0, dz - z0)
 
@@ -567,23 +621,179 @@ def water_cover(objs):
     return cover
 
 
-def water_biome(tx, ty, h, cover):
-    """The tile's biome raster (MASK x MASK, row 0 south) with WATER where a strip covers a pixel's centre and the
-    ground there is under SEA (the pixel's centre is vertex 2i + 1), GRASS elsewhere; None without any WATER."""
+def water_biome(tx, ty, h, cover, b):
+    """b (the tile's biome raster, MASK x MASK, row 0 south) with WATER where a strip covers a pixel's centre and the
+    ground there is under SEA (the pixel's centre is vertex 2i + 1); the count painted."""
     c = TILE / MASK
     x0, z0 = tx * TILE + c / 2, ty * TILE + c / 2
     paint = cover.game((x0, z0, x0 + TILE - c, z0 + TILE - c), MASK) & (h[1::2, 1::2] < SEA)
-    if not paint.any():
-        return None
-    b = np.full((MASK, MASK), GRASS, np.uint8)
     b[paint] = WATER
-    return b
+    return int(paint.sum())
 
 
-def shape_tile(tx, ty, ground, bed, tts, trestle=None, cover=None, portals=None):
+def layer_classes(names):
+    """Each of DV's ground layers' class: LAYER_CLASS where build read LAYER_NAMES (or no names), else by name."""
+    if not names or tuple(names) == LAYER_NAMES:
+        return LAYER_CLASS
+    out = []
+    for n in names:
+        out.append(next((c for w, c in LAYER_WORDS if w in (n or "")), GRASS))
+    return tuple(out)
+
+
+def _hash01(ix, iz, salt):
+    """A value in 0..1 for each integer lattice point, the same everywhere for the same point and salt."""
+    h = (np.asarray(ix, np.int64) * 73856093 ^ np.asarray(iz, np.int64) * 19349663 ^ salt * 83492791) & 0xFFFFFFFF
+    h = (h ^ (h >> 13)) * 1274126177 & 0xFFFFFFFF
+    h = (h ^ (h >> 16)) & 0xFFFFFFFF
+    return h.astype(np.float64) / 4294967295.0
+
+
+def value_noise(gx, gz, salt, cell=COVER_CELL):
+    """Smooth value noise in -0.5..0.5 at game (gx, gz) on a `cell` m lattice, seam-free (world coordinates)."""
+    u, v = np.asarray(gx) / cell, np.asarray(gz) / cell
+    iu, iv = np.floor(u), np.floor(v)
+    fu, fv = u - iu, v - iv
+    fu, fv = fu * fu * (3 - 2 * fu), fv * fv * (3 - 2 * fv)
+    iu, iv = iu.astype(np.int64), iv.astype(np.int64)
+    a, b = _hash01(iu, iv, salt), _hash01(iu + 1, iv, salt)
+    c, d = _hash01(iu, iv + 1, salt), _hash01(iu + 1, iv + 1, salt)
+    return (a * (1 - fu) + b * fu) * (1 - fv) + (c * (1 - fu) + d * fu) * fv - 0.5
+
+
+def clearance(tx, ty, pts):
+    """Distances (m, octagonal) from each biome cell's centre of tile (tx, ty) to the nearest track point, and to the
+    nearest yard track point; pts: game x, z of every non-tunnel track 1 m apart, and a yard flag. inf where none
+    lies within CLEAR_PAD cells of the tile."""
+    c = TILE / MASK
+    n = MASK + 2 * CLEAR_PAD
+    gx0, gz0 = tx * TILE - CLEAR_PAD * c, ty * TILE - CLEAR_PAD * c
+    px, pz, yard = pts
+    out = []
+    for sel in (None, yard):
+        m = (px >= gx0) & (px < gx0 + n * c) & (pz >= gz0) & (pz < gz0 + n * c)
+        if sel is not None:
+            m &= sel
+        A = np.full((n, n), -np.inf)
+        if m.any():
+            A[((pz[m] - gz0) // c).astype(np.int64), ((px[m] - gx0) // c).astype(np.int64)] = 0.0
+            d = -cone_dilate8(A, c)
+        else:
+            d = np.full((n, n), np.inf)
+        out.append(d[CLEAR_PAD:CLEAR_PAD + MASK, CLEAR_PAD:CLEAR_PAD + MASK])
+    return out
+
+
+def dv_flat(ground, tx, ty):
+    """For each biome cell of tile (tx, ty): whether DV's own ground lies within FLAT_RANGE m over the FLAT_WINDOW m
+    square round its centre (read on DV's 1 m grid every 2 m), its ground under DV's water left out."""
+    c = TILE / MASK
+    half = FLAT_WINDOW // 2
+    dx0, dz0 = common.to_dv(tx * TILE, ty * TILE)
+    x0, z0 = int(math.floor(dx0)) - half - 2, int(math.floor(dz0)) - half - 2
+    n = TILE + 2 * half + 6
+    xi = np.clip(np.arange(x0, x0 + n, 2), 0, ground.T.shape[1] - 1)
+    zi = np.clip(np.arange(z0, z0 + n, 2), 0, ground.T.shape[0] - 1)
+    A = np.asarray(ground.T[np.ix_(zi, xi)], dtype=np.float64) * dvterrain.TILE_SCALE
+    k = half // 2 * 2 + 1                       # window in 2 m samples (13)
+    from numpy.lib.stride_tricks import sliding_window_view as win
+    wet = A < SEA                               # DV's water: a pier's or a quay's drop to the sea bed doesn't count
+    mx = win(np.where(wet, -np.inf, A), k, axis=1).max(-1); mn = win(np.where(wet, np.inf, A), k, axis=1).min(-1)
+    mx = win(mx, k, axis=0).max(-1); mn = win(mn, k, axis=0).min(-1)
+    rng = np.where(np.isfinite(mx), mx - mn, 0.0)   # [j, i]: the window from sample (j, i), centre (j + k // 2, ...)
+    ctr = (np.arange(MASK) + 0.5) * c
+    I = np.clip(np.rint((dx0 + ctr - x0) / 2.0).astype(np.int64) - k // 2, 0, rng.shape[1] - 1)
+    J = np.clip(np.rint((dz0 + ctr - z0) / 2.0).astype(np.int64) - k // 2, 0, rng.shape[0] - 1)
+    return rng[np.ix_(J, I)] < FLAT_RANGE
+
+
+def land_cover(tx, ty, h, raw, splat, classes, pts, pads, cover, ground=None):
+    """The tile's biome raster (MASK x MASK, row 0 south; a pixel's centre is vertex 2i + 1) and its class counts.
+    From DV's ground layers at each pixel's centre: each class's score is the sum of its layers' weights plus value
+    noise (COVER_NOISE), the highest wins. Then: DV's sea and river beds (DV's ground under SEA, no strip over it) are
+    BED, SHORE_BED where they rise to the shore; no TREES within TREE_CLEAR m of a track (SHRUB from SHRUB_CLEAR),
+    neither within SHRUB_CLEAR; GRAVEL within YARD_BAND m of a yard track; BUILT within PAD_EDGE m of a prop's
+    foundation and no TREES or SHRUB within PAD_CLEAR; WATER under the strips (water_biome). With DV's layers as
+    LAYER_NAMES, fir woods in patches over DV's meadow layer (MEADOW_LAYERS); with ground, no TREES or SHRUB on DV's
+    own flat pads (dv_flat)."""
+    c = TILE / MASK
+    gx = tx * TILE + (np.arange(MASK) + 0.5) * c
+    gz = ty * TILE + (np.arange(MASK) + 0.5) * c
+    GX, GZ = np.meshgrid(gx, gz)
+    DX, DZ = common.to_dv(GX, GZ)
+    W = splat(DX, DZ)                                       # (MASK, MASK, 16)
+    codes = sorted(set(classes))
+    score = np.stack([W[..., [k for k, cl in enumerate(classes) if cl == code]].sum(-1) for code in codes])
+    score += COVER_NOISE * np.stack([value_noise(GX, GZ, code) for code in codes])
+    b = np.asarray(codes, np.uint8)[np.argmax(score, axis=0)]
+    if classes == LAYER_CLASS:      # the fir woods over DV's meadows
+        meadow = (b == GRASS) & (W[..., list(MEADOW_LAYERS)].sum(-1) >= MEADOW_MIN)
+        wood = 0.65 * value_noise(GX, GZ, 501, WOOD_CELLS[0]) + 0.35 * value_noise(GX, GZ, 502, WOOD_CELLS[1])
+        b[meadow & (wood > WOOD_SHRUB)] = SHRUB
+        b[meadow & (wood > WOOD_TREES)] = TREES
+    if ground is not None:
+        b[((b == TREES) | (b == SHRUB)) & dv_flat(ground, tx, ty)] = GRASS
+    hp, rp = h[1::2, 1::2], raw[1::2, 1::2]
+    bed = rp < SEA
+    if cover is not None:
+        bed &= ~cover.game((gx[0], gz[0], gx[-1], gz[-1]), MASK)
+    b[bed] = BED
+    b[bed & (hp > SEA + 0.3)] = SHORE_BED
+    d_any, d_yard = clearance(tx, ty, pts)
+    b[(b == TREES) & (d_any < TREE_CLEAR)] = SHRUB
+    b[((b == TREES) | (b == SHRUB)) & (d_any < SHRUB_CLEAR)] = GRASS
+    b[d_yard < YARD_BAND] = GRAVEL
+    for _, rects, _ in pads or ():
+        x0, x1 = DX[0, 0] - PAD_CLEAR - 60, DX[0, -1] + PAD_CLEAR + 60
+        z0, z1 = DZ[0, 0] - PAD_CLEAR - 60, DZ[-1, 0] + PAD_CLEAR + 60
+        if not any(x0 <= r[0] <= x1 and z0 <= r[1] <= z1 for r in rects):
+            continue
+        d = np.min([scenery.rect_distance(DX, DZ, r) for r in rects], axis=0)
+        b[((b == TREES) | (b == SHRUB)) & (d < PAD_CLEAR)] = GRASS
+        b[d < PAD_EDGE] = BUILT
+    water = water_biome(tx, ty, h, cover, b) if cover is not None else 0
+    v, n = np.unique(b, return_counts=True)
+    return b, {int(k): int(m) for k, m in zip(v, n)}, water
+
+
+def clear_points(S, N, segs):
+    """Every selected segment outside a tunnel, 1 m apart: game x, z and whether it's a yard track (land_cover)."""
+    X, Z, Y = [], [], []
+    for sid in sorted(segs):
+        sg = S[sid]
+        if sg.get("flags", 0) & common.FLAG_TUNNEL:
+            continue
+        p = common.sample(common.curve(N, sg), 1.0)[0]
+        X.append(p[:, 0] + common.OFFSET[0]); Z.append(p[:, 2] + common.OFFSET[2])
+        Y.append(np.full(len(p), bool(sg.get("flags", 0) & common.FLAG_YARD)))
+    if not X:
+        return np.zeros(0), np.zeros(0), np.zeros(0, bool)
+    return np.concatenate(X), np.concatenate(Z), np.concatenate(Y)
+
+
+def flatten_pads(hc, cm, dx, dz, pads):
+    """hc with each prop's foundation (pads: scenery.pads) at its height, blended out by a cosine over its falloff;
+    cores (cm) never move. None when no pad reaches the window."""
+    x0, x1, z0, z1 = float(dx.min()), float(dx.max()), float(dz.min()), float(dz.max())
+    out = None
+    for y, rects, fall in pads:
+        if not any(x0 - 80 <= r[0] <= x1 + 80 and z0 - 80 <= r[1] <= z1 + 80 for r in rects):
+            continue
+        d = np.min([scenery.rect_distance(dx, dz, r) for r in rects], axis=0).reshape(hc.shape)
+        near = (d < fall) & ~cm
+        if not near.any():
+            continue
+        w = 0.5 * (1 + np.cos(np.pi * np.clip(d / fall, 0, 1)))
+        base = hc if out is None else out
+        out = np.where(near, base + w * (y - base), base)
+    return out
+
+
+def shape_tile(tx, ty, ground, bed, tts, trestle=None, cover=None, portals=None, pads=None):
     """Heights (RES x RES, row 0 south, column 0 west) of one game tile, in metres; its shaped-vertex count; DV's own
     ground at the same vertices (for the step check); what the slope limit round the track moved; what the
-    trestle raise did; and what the portal covers raised (RES x RES, or None with no portal near).
+    trestle raise did; and what the portal covers raised (RES x RES, or None with no portal near). pads: the props'
+    foundations (scenery.pads), flattened after the trestles, before the portal covers.
 
     Shaped on the tile plus EDGE vertices round it (so neighbouring tiles agree at their seam): DV's ground through
     dv_ground, the bed and its blend, the turntable pits; then round the track the banks (bank_limit): no cut face or
@@ -719,6 +929,11 @@ def shape_tile(tx, ty, ground, bed, tts, trestle=None, cover=None, portals=None)
             tr = {"cells": int((up & inner).sum()), "raisedMax": float((new - hc)[inner].max()),
                   "short": int((short > 0.005).sum()), "shortMax": float(max(0.0, short.max()) if len(short) else 0.0),
                   "wet": int((up & inner & (raw < SEA).reshape(NG, NG)).sum()), "capped": int((capped & up & inner).sum())}
+            hc = new
+    # the props' foundations, flattened (flatten_pads)
+    if pads:
+        new = flatten_pads(hc, cm, dx, dz, pads)
+        if new is not None:
             hc = new
     # the portals' rock shells, covered (portal_cover)
     lift = None
@@ -867,9 +1082,11 @@ def _init(path):
             os._exit(1)
         threading.Thread(target=watch, name="dvrr-parent-watch", daemon=True).start()
     with open(path, "rb") as fh:
-        bed, tts, by_tile, probes, trestle, strips, portals = pickle.load(fh)
+        bed, tts, by_tile, probes, trestle, strips, portals, pts, pads = pickle.load(fh)
+    splat = dvterrain.Splat()
     _W.update(ground=dvterrain.Ground(), bed=bed, tts=tts, by_tile=by_tile, probes=probes, trestle=trestle,
-              cover=water_cover(strips), portals=portals)
+              cover=water_cover(strips), portals=portals, pts=pts, pads=pads, splat=splat,
+              classes=layer_classes(splat.names))
 
 
 @contextlib.contextmanager
@@ -932,7 +1149,7 @@ def tile_job(t):
     tx, ty = t
     t0 = time.perf_counter()
     h, n, raw, moved, tr, lift = shape_tile(tx, ty, _W["ground"], _W["bed"], _W["tts"], _W["trestle"], _W["cover"],
-                                            _W["portals"])
+                                            _W["portals"], _W["pads"])
     sec = time.perf_counter() - t0
     # what the covers raised, each vertex once (a tile's last row and column are its neighbour's first)
     cov = {"cells": 0, "m3": 0.0, "max": 0.0, "at": None}
@@ -943,7 +1160,8 @@ def tile_job(t):
             jj, ii = np.unravel_index(int(np.argmax(own)), own.shape)
             cov = {"cells": int(up.sum()), "m3": float(own[up].sum()) * H * H, "max": float(own[jj, ii]),
                    "at": [round(tx * TILE + ii * H, 1), round(ty * TILE + jj * H, 1)]}
-    bio = water_biome(tx, ty, h, _W["cover"]) if _W["cover"] is not None else None
+    bio, classes, water = land_cover(tx, ty, h, raw, _W["splat"], _W["classes"], _W["pts"], _W["pads"], _W["cover"],
+                                     _W["ground"])
     riff, mn, mx = encode(h, bio)
     dec = decode(riff)
     got = {k: ground_at({(tx, ty): dec}, *_W["probes"][k]) for k in _W["by_tile"].get((tx, ty), [])}
@@ -959,7 +1177,7 @@ def tile_job(t):
                "dvStep": round(float(dv[jj, ii]), 1), "oursThere": round(float(ours[jj, ii]), 2)}
     return {"t": t, "riff": riff, "mn": mn, "mx": mx, "n": n, "moved": moved, "tr": tr, "cov": cov, "sec": sec,
             "got": got,
-            "water": 0 if bio is None else int((bio == WATER).sum()),
+            "water": water, "classes": classes,
             "max": float(ours.max()),
             "dvMax": float(dv.max()), "dvOver": int((dv > STEP_LIMIT).sum()), "over": over, "dvWorst": dvw,
             "edges": (dec[:, 0].copy(), dec[:, -1].copy(), dec[0, :].copy(), dec[-1, :].copy())}
@@ -990,6 +1208,14 @@ def build(S, N, segs, tts, sink, probes=None, whole=False, log=print, procs=None
     bed = tuple(bed) + (np.where(ends(True), 2, ends(False, END_LEVEL)).astype(np.uint8),)
     trestle, trep = trestle_targets(S, N, segs, ground)
     portals = portal_ends(S, N, segs)
+    try:
+        splat = dvterrain.Splat()
+    except FileNotFoundError:
+        raise SystemExit("DV's ground layers are missing from the work folder: the terrain cache step "
+                         "(tools/terrain/dvterrain.py build) makes them")
+    props = scenery.plan(S, N, segs, ground=ground) if whole else []   # gen writes them on a whole map only
+    pads = scenery.pads(props)
+    pts = clear_points(S, N, segs)
     tts = tt_rims(tts, ground)
     strips = water_strips() if whole else None       # gen writes them on a whole map only
     need = all_tiles() if whole else tiles_needed(S, N, segs)
@@ -1003,6 +1229,7 @@ def build(S, N, segs, tts, sink, probes=None, whole=False, log=print, procs=None
           "dvOverList": []}
     tst = {"cells": 0, "raisedMax": 0.0, "short": 0, "shortMax": 0.0, "wet": 0, "capped": 0}
     cst = {"cells": 0, "m3": 0.0, "top": []}
+    cls = {}
     secs = []
     edges = {}
     procs = min(procs or common.default_jobs(), common.MAX_JOBS)
@@ -1012,7 +1239,7 @@ def build(S, N, segs, tts, sink, probes=None, whole=False, log=print, procs=None
     fd, data = tempfile.mkstemp(prefix="dvrr-terrain-", suffix=".pkl", dir=common.WORK if common.WORK else None)
     try:
         with os.fdopen(fd, "wb") as fh:
-            pickle.dump((bed, tts, by_tile, probes, trestle, strips, portals), fh, pickle.HIGHEST_PROTOCOL)
+            pickle.dump((bed, tts, by_tile, probes, trestle, strips, portals, pts, pads), fh, pickle.HIGHEST_PROTOCOL)
         with ProcessPoolExecutor(procs, initializer=_init, initargs=(data,)) as pool, _stop_on_error(pool):
             with _deaf_start():
                 results = pool.map(tile_job, need, chunksize=2)     # every worker is started in here
@@ -1026,6 +1253,8 @@ def build(S, N, segs, tts, sink, probes=None, whole=False, log=print, procs=None
                     got[k] = v
                 st["max"] = max(st["max"], r["max"])
                 st["water"] = st.get("water", 0) + r["water"]
+                for k, v in r["classes"].items():
+                    cls[k] = cls.get(k, 0) + v
                 st["dvMax"] = max(st["dvMax"], r["dvMax"])
                 st["dvOver"] += r["dvOver"]
                 st["raised"] = max(st["raised"], r["moved"]["raised"])
@@ -1082,6 +1311,11 @@ def build(S, N, segs, tts, sink, probes=None, whole=False, log=print, procs=None
            "turntableRims": [[round(t["position"][0]), round(t["position"][2]), round(t["rim"], 2)] for t in tts
                              if t["rim"] > RIM_R],
            "waterFloor": {"strips": len(strips) if strips else 0, "waterPixels": st.get("water", 0)},
+           "landCover": {"layers": splat.names, "classes": {str(k): round(v / max(1, sum(cls.values())), 4)
+                                                             for k, v in sorted(cls.items())},
+                         "treesHectares": round(cls.get(TREES, 0) * (TILE / MASK) ** 2 / 1e4),
+                         "shrubHectares": round(cls.get(SHRUB, 0) * (TILE / MASK) ** 2 / 1e4)},
+           "props": scenery.report(props),
            "steps": {"pass": st["overCount"] == 0 and st["seam"] < 0.05, "limit": STEP_LIMIT,
                      "maxStep": round(st["max"], 3), "over": st["overCount"], "overList": st["over"],
                      "seamMismatchMax": round(st["seam"], 4), "seamWorstAt": st.get("seamAt"),

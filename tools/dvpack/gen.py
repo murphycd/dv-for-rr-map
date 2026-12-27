@@ -55,7 +55,7 @@ import mapjson  # noqa: E402  tools/pack/mapjson.py
 import priority  # noqa: E402  tools/track/priority.py
 
 DEFAULT_YARDS = ["MF", "IMW"]
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 CREDITS = "Layout from Derail Valley by Altfuture."   # the map's and terrain's credits, the terrain's attribution
 PARTS_LOAD = "rr/repair-parts"
 ORIGIN = {"latitude": 46.0, "longitude": 8.0}   # never fetched: Fetch Terrain must not be used on this pack
@@ -456,11 +456,13 @@ def build(yards, name, sink, tables_from=None, log=print, jobs=None):
     pax_rep["legRoutes"] = [{"line": lid, "from": a, "to": b, "segments": None if segs is None else len(segs)}
                             for lid, a, b, segs in pax_legs]
     pax_avoid = sorted({x for *_, segs in pax_legs for x in segs or ()})
-    # ---- a water column: Main.rl's world probe (tools/tables/build.py WORLD_PROBE). At the Harbor's loco service
-    # (DV's pitstops there) in a whole-map build, else by the interchange's outer end; on a side clear of all track.
+    # ---- a water column: Main.rl's world probe (tools/tables/build.py WORLD_PROBE). At the Harbor's water tower
+    # (DV's pitstops there that sell water: by the turntable lead) in a whole-map build, else by the interchange's
+    # outer end; on a side clear of all track.
     nearest = lambda q: min(stations, key=lambda y: (math.hypot(q[0] - stations[y]["pos"][0], q[2] - stations[y]["pos"][2]), y))
     pits = [(p["pos"][0] + common.OFFSET[0], p["pos"][2] + common.OFFSET[2])
-            for p in load_json(common.STATIONS).get("pitstops", []) if nearest(p["pos"]) == subset.HARBOR]
+            for p in load_json(common.STATIONS).get("pitstops", [])
+            if nearest(p["pos"]) == subset.HARBOR and "water" in p.get("offers", ("water",))]
     col = None
     if whole and pits:
         near = sorted({T.segs[int(T.SI[k])] for x, z in pits for k in T.near(x, z, COLUMN_NEAR)
@@ -777,7 +779,7 @@ def service_stations(S, N, G, gs, gn, gt, T, data, stations, sel_yards, whole, i
                      "fuel": None if not st["fuel"] else {k: st["fuel"][k]
                                                           for k in ("track", "metres", "ends", "chain")},
                      "facilities": {f["kind"]: {"at": [round(v, 1) for v in f["position"]], "side": f.get("side"),
-                                                "groundBelow": f.get("groundBelow"),
+                                                "groundBelow": f.get("groundBelow"), "lead": bool(f.get("lead")),
                                                 "object": f.get("id") or service_object_id(st["id"], f["kind"])}
                                     for f in st["facilities"]},
                      "missing": st["missing"]} for st in done]}

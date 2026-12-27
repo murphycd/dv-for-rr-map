@@ -3465,7 +3465,8 @@ func claimFound(c, why, props) {
     }
     var how = {"near": "walked up to it", "selected": "selected it", "coupled": "coupled to it", "moved": "moved it"}
     if coach {
-        log.info("\(PREFIX) found \(what)s: \(spot) (\(c.name)), the player \(how[why]); they're theirs now")
+        var whats = what == "coach" ? "coaches" : what + "s"
+        log.info("\(PREFIX) found \(whats): \(spot) (\(c.name)), the player \(how[why]); they're theirs now")
         // the cars its spot recorded: a coach set's count was the save's coachCars; a parts car is one (a pair in
         // a save from an earlier version)
         var n = ids.keys().count

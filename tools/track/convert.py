@@ -2032,6 +2032,7 @@ def main(argv=None):
     # yard tracks whose DV line wavers, laid straight (move.STRAIGHT); then the curves the game caps under DV's
     # signs, moved a little off DV's line (move.py; --no-move skips only this); the fit figures follow
     straight = move.straighten_yards(cv, g, log=cv.log)
+    straight_lines = move.straighten_lines(cv, g, EASE_SKIP_TRACKS, log=cv.log)
     moved = {} if a.no_move else move.move_curves(cv, g, EASE_SKIP_TRACKS, liner_drift, log=cv.log)
     for i, sid in enumerate(g["fit_ids"]):
         if sid in g["segments"] and (g["segments"][sid].get("_moved") or g["segments"][sid].get("_straight")):
@@ -2063,7 +2064,7 @@ def main(argv=None):
                                  for i, sid in enumerate(g["fit_ids"]) if sid in g["segments"]
                                  and g["segments"][sid].get("_moved") and over(g["fit_lat"][i], g["fit_h"][i], g["bore"][i])]
     report["merged"]["moved"] = moved
-    straight = dict(tracks=straight, beyond_tolerance=[
+    straight = dict(tracks=straight, lines=straight_lines, beyond_tolerance=[
         dict(id=sid, off_dv=g["fit_lat"][i], off_dv_height=g["fit_h"][i]) for i, sid in enumerate(g["fit_ids"])
         if sid in g["segments"] and g["segments"][sid].get("_straight") and not g["segments"][sid].get("_moved")
         and over(g["fit_lat"][i], g["fit_h"][i], g["bore"][i])])

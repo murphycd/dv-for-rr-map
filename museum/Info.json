@@ -2,7 +2,7 @@
   "identifier": "dv/dv-museum",
   "name": "Derail Valley Museum",
   "author": "Crayon",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Optional add-on for the Derail Valley map: the City South museum gets its full-size 52 m turntable and a big brick roundhouse built in code. Needs DLL mods allowed. The map plays fine without it.",
   "assemblies": ["DvMuseum.dll"],
   "dependencies": {

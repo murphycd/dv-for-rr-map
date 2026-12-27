@@ -42,7 +42,8 @@ geom.posting_degrees, switchcheck). One that breaks a rule is scaled back toward
 units round the segments that broke it. One that raises a limit and breaks nothing is shrunk toward no move as far
 as it keeps every limit it reached, and kept; otherwise that neighbourhood stays as the merge laid it.
 
-straighten_yards, which convert.py runs before move_curves, lays the yard tracks in STRAIGHT straight (its note below).
+straighten_yards, which convert.py runs before move_curves, lays the yard tracks in STRAIGHT straight, and
+straighten_lines the lines through ladders of switches in STRAIGHT_LINES (their notes below).
 """
 import collections, math, sys
 
@@ -181,7 +182,7 @@ class Others:
 
 
 class Mover:
-    def __init__(self, cv, g, skip_tracks, liner=None, log=print):
+    def __init__(self, cv, g, skip_tracks, liner=None, log=print, straight=(), hold=()):
         self.cv, self.g, self.log, self.liner = cv, g, log, liner
         self.N, self.S = g["nodes"], g["segments"]
         self.skip_tracks = set(skip_tracks)
@@ -199,7 +200,7 @@ class Mover:
         self.cid = {sid: v[0] for sid, v in self.span.items()}
         self.cid.update({sid: -1 - i for i, sid in enumerate(stubs)})
         cv._ease_maps()
-        self._frozen()
+        self._frozen(hold)
         self._switch_units()
         self.samples = {sid: self.curve_points(sid, self.pose) for sid in sorted(self.cid)}
         self.samples0 = dict(self.samples)     # as the merge laid them: what the clearance rule measures against
@@ -210,6 +211,9 @@ class Mover:
                 P = self.curve(sid, self.pose0)
                 if max(geom.raw_degrees(P)) < Y_STRAIGHT:
                     self.ystraight[sid] = float(self.bow(self.samples0[sid]).max()) + Y_BOW
+        for sid in sorted(straight):      # STRAIGHT_LINES' routes: kept as straight as they are, as such a yard track
+            if sid in self.span:
+                self.ystraight[sid] = float(self.bow(self.samples0[sid]).max()) + Y_BOW
         self.cells = collections.defaultdict(list)
         for sid, q in self.samples.items():
             for k in sorted({(int(x // 16), int(z // 16)) for x, z in q[:, [0, 2]]}):
@@ -230,9 +234,9 @@ class Mover:
                 self.sibling[a], self.sibling[b] = b, a
 
     # ---- the graph
-    def _frozen(self):
+    def _frozen(self, hold=()):
         N, S, cv = self.N, self.S, self.cv
-        fz = {}
+        fz = {n: "a straight line (STRAIGHT_LINES)" for n in hold if n in N}
         for n, v in sorted(N.items()):
             if v.get("isDiamond"):
                 fz[n] = "diamond"
@@ -871,8 +875,11 @@ class Mover:
 
 def move_curves(cv, g, skip_tracks, liner=None, log=print):
     """Move curves so the game's caps reach DV's signs (the module's note). Changes g in place; returns the report.
-    liner: convert.liner_drift, so a segment in a bore keeps its liner within TUN_LINER (or what it had)."""
-    mv = Mover(cv, g, skip_tracks, liner, log)
+    liner: convert.liner_drift, so a segment in a bore keeps its liner within TUN_LINER (or what it had). The routes
+    of STRAIGHT_LINES stay as straighten_lines left them: their inner nodes don't move (a switch with one of them
+    doesn't), and their segments stay as straight as they are, as a straight yard segment does."""
+    mv = Mover(cv, g, skip_tracks, liner, log, straight={x for v in STRAIGHT_LINES.values() for x in v["route"]},
+               hold={n for v in STRAIGHT_LINES.values() for n in _route_nodes(g["segments"], v["route"])[1:-1]})
     before = {sid: mv.need(sid) for sid in sorted(mv.S)}
     rows = []
     probs = [(k, t, u) for k in range(PASSES) for t, u in mv.problems()]
@@ -1110,6 +1117,109 @@ def _straighten(cv, g, at, tid, log):
                                                                  mph=s.get("speedLimit", 0), degrees=deg))
     log("  straighten %s: body %.0f-%.0f m, nodes moved %s" % (tid, g0 - A, g1 - A, moved))
     return report
+
+
+# ---- through lines of switches laid straight (convert.py runs this after straighten_yards, before move_curves)
+# A line through a ladder of switches that DV lays straight (within 0.25 m) but whose switches move_curves shifted and
+# turned to ease the curves off their diverging legs, which put an S in it (window 8 marker 13: HB's line from S-0412
+# to S-0254 wavered 1.2 m over 150 m). Each route (its segments in order) is re-laid: every node between its two end
+# nodes onto one least-squares line through DV's line along `fit` (default: the inner segments), each switch moving
+# whole (the switch
+# node and its legs' far ends shift and turn as one: Mover.apply), its node on the line and turned to the line's
+# heading; the end segments meet the line from the end nodes, which stay. Mover.exact's rules hold (limits never
+# drop, other track's clearance, switchcheck, within OFF of DV's line); move_curves then leaves the route's inner
+# nodes and their switches where this put them (Mover hold), and its segments as straight (Mover straight, Y_BOW).
+STRAIGHT_LINES = {
+    "HB S-0403 and S-0402": dict(
+        route=["SH_Road_14.0", "SJS-0403-HB.T.0", "SH_Road_28~S-0402-HB~S-0403-HB.0", "SJS-0402-HB.T.0",
+               "SH_Road_28~S-0401-HB.0"],
+        fit=["SJS-0403-HB.T.0", "SH_Road_28~S-0402-HB~S-0403-HB.0", "SJS-0402-HB.T.0", "SH_Road_28~S-0401-HB.0",
+             "SJS-0401-HB.T.0"],
+        why="HB's line through the S-0403, S-0402 and S-0401 ladder: DV's within 0.23 m of straight from S-0403 to "
+            "S-0401, 0.9 deg between the back-to-back S-0403 and S-0402; move_curves put a 1.2 m S in it easing Road "
+            "15 and Road 29. S-0401 stays where DV has it: moving it drops Road 16 off its diverging leg from 25 to 20 mph"),
+}
+
+
+def _route_nodes(S, route):
+    """A route's nodes in order (its segments in order, S the graph's segments), or [] where it doesn't run end to
+    end."""
+    if len(route) < 2 or any(e not in S for e in route):
+        return []
+    first = [n for n in (S[route[0]]["a"], S[route[0]]["b"]) if n not in (S[route[1]]["a"], S[route[1]]["b"])]
+    if len(first) != 1:
+        return []
+    nodes = first
+    for e in route:
+        if nodes[-1] not in (S[e]["a"], S[e]["b"]):
+            return []
+        nodes.append(S[e]["b"] if S[e]["a"] == nodes[-1] else S[e]["a"])
+    return nodes
+
+
+def straighten_lines(cv, g, skip_tracks, lines=None, log=print):
+    """Lay each route in `lines` (STRAIGHT_LINES) straight (the note above). Changes g in place; returns {name: what
+    it did}. Node and segment ids stay."""
+    lines = STRAIGHT_LINES if lines is None else lines
+    mv = Mover(cv, g, skip_tracks, None, log)
+    out = {name: _straight_line(mv, name, lines[name]["route"], lines[name].get("fit"), log) for name in sorted(lines)}
+    moved, changed = mv.write()
+    for name, r in out.items():
+        if r.get("done"):
+            r["segments"] = {e: dict(mph=g["segments"][e].get("speedLimit", 0), degrees=g["segments"][e]["_degrees"],
+                                     off_dv=g["segments"][e]["_fit"][0]) for e in r["segments"]}
+    return out
+
+
+def _straight_line(mv, name, route, fit, log):
+    S = mv.S
+
+    def fail(why):
+        log("  warning: straighten %s: %s, left as is" % (name, why))
+        return dict(done=False, why=why)
+    fit = route[1:-1] if fit is None else fit
+    if len(route) < 3 or any(e not in S or e not in mv.span for e in list(route) + list(fit)):
+        return fail("its segments aren't all track with a DV line")
+    nodes = _route_nodes(S, route)
+    if not nodes:
+        return fail("its segments don't run end to end")
+    units = {}
+    for n in nodes[1:-1]:
+        u = mv.unit_of(n)
+        if u is None:
+            return fail("node %s can't move (%s)" % (n, mv.frozen.get(n) or mv.stuck.get(mv.owner.get(n), "?")))
+        units[u[0]] = u[1]
+    units = sorted(units.items())
+    if any(n in (nodes[0], nodes[-1]) for _, ns in units for n in ns):
+        return fail("an end node moves with a switch")
+    # the line: least squares through DV's line along the fit segments
+    q = []
+    for e in fit:
+        ci, s0, s1 = mv.span[e]
+        q.append(mv.cv.chains[ci].at(np.append(np.arange(s0, s1, 1.0), s1))[0][:, [0, 2]])
+    q = np.concatenate(q)
+    m = q.mean(axis=0)
+    u = np.linalg.svd(q - m)[2][0]
+    yaw = math.degrees(math.atan2(u[0], u[1]))
+    cross = lambda a, b: a[0] * b[1] - a[1] * b[0]
+    x = np.zeros(mv.nvars(units))
+    for o, (k, ns) in zip(mv.slots(units), units):
+        pk, _, yk = mv.pose[k]
+        x[o] = -cross(pk[[0, 2]] - m, u) / cross(right_of(yk)[[0, 2]], u)     # onto the line, to its right
+        x[o + 1] = (yaw - yk + 90.0) % 180.0 - 90.0                         # turned to the line's heading
+    pb = mv.setup(list(route), units)
+    if pb is None:
+        return fail("a segment it moves has no DV line")
+    res, swbad = mv.exact(pb, x)
+    bad = ["%s: %s" % (e, b) for e in sorted(res) for b in res[e]["bad"]] + swbad
+    if bad:
+        return fail("; ".join(bad))
+    mv.commit(dict(pb=pb, res=res, x=x))
+    moved = {n: round(float(np.hypot(*(mv.pose[n][0] - mv.pose0[n][0])[[0, 2]])), 3) for _, ns in units for n in ns}
+    log("  straighten %s: line %.3f deg, nodes moved %s" % (name, yaw % 180.0, moved))
+    return dict(done=True, line_yaw=round(yaw % 180.0, 3), nodes=moved,
+                turned={k: round(float(x[o + 1]), 3) for o, (k, _) in zip(mv.slots(units), units)},
+                segments=sorted(pb["segs"]))
 
 
 def _yard_clearance(cv, g, ci, segs, curves, old, spans):

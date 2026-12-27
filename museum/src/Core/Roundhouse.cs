@@ -154,8 +154,10 @@ namespace DvMuseum.Core
                 Box(yaw, f0 - 0.12f, f1 + 0.12f, -2.0f, 2.0f, WindowLow - 0.2f, WindowLow, T, "front sill");
                 Box(yaw, f0 - 0.1f, f1 + 0.1f, -0.07f, 0.07f, WindowLow, WindowHigh, T, "front bar");
                 Box(yaw, f0 - 0.1f, f1 + 0.1f, -1.8f, 1.8f, 10.55f, 10.7f, T, "front bar");
-                Slab(yaw, f0 - 0.08f, f1 + 0.08f, -Edge(f0 - 0.08f), -d, -Edge(f1 + 0.08f), -d, Base, Base, 0.8f, 0.8f, T, "plinth");
-                Slab(yaw, f0 - 0.08f, f1 + 0.08f, d, Edge(f0 - 0.08f), d, Edge(f1 + 0.08f), Base, Base, 0.8f, 0.8f, T, "plinth");
+                // the plinths stand 0.08 m proud of the pier, 0.05 m on the door side (the car envelope allows no more; flush, the
+                // concrete and the brick fought for the same face)
+                Slab(yaw, f0 - 0.08f, f1 + 0.08f, -Edge(f0 - 0.08f), -d + 0.05f, -Edge(f1 + 0.08f), -d + 0.05f, Base, Base, 0.8f, 0.8f, T, "plinth");
+                Slab(yaw, f0 - 0.08f, f1 + 0.08f, d - 0.05f, Edge(f0 - 0.08f), d - 0.05f, Edge(f1 + 0.08f), Base, Base, 0.8f, 0.8f, T, "plinth");
             }
 
             // back wall behind the buffers, two tall windows in it
